@@ -1,0 +1,23 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Data lives in Box; copy it into data/ manually (see data/README.md)
+data/*
+!data/.gitkeep
+!data/README.md
+
+# Generated outputs (extracted frames, calibration results, ...)
+outputs/*
+!outputs/.gitkeep
+
+# Large media / ZED recordings anywhere in the repo
+*.svo
+*.svo2
+*.mp4
+*.avi
+*.mkv

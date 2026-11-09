@@ -1,0 +1,29 @@
+[project]
+name = "atlantic-salmon-computer-vision"
+version = "0.1.0"
+description = "Computer vision for non-invasive Atlantic salmon measurement (UMBC CMSC 672)"
+readme = "README.md"
+requires-python = ">=3.10,<3.14"
+dependencies = [
+    "numpy>=1.26",
+    "opencv-python>=4.9",
+    "dearpygui>=2.0",
+]
+
+# NOTE: pyzed is NOT on PyPI. Install it from the ZED SDK (see README):
+#   uv run python "C:\Program Files (x86)\ZED SDK\get_python_api.py"
+# The ZED SDK installer ships get_python_api.py, which downloads the matching wheel.
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "ruff>=0.6",
+]
+
+[tool.ruff]
+line-length = 100
+src = ["scripts", "tests"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["scripts"]
