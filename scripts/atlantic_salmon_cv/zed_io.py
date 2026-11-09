@@ -1,11 +1,16 @@
 """Reading ZED recordings (.svo/.svo2) via pyzed with random access."""
 
+import os
 from pathlib import Path
 
 import numpy as np
 
 
 def _import_sl():
+    # Python 3.8+ doesn't search PATH for extension-module DLL dependencies on Windows.
+    sdk_bin = Path(os.environ.get("ZED_SDK_ROOT_DIR", r"C:\Program Files (x86)\ZED SDK")) / "bin"
+    if hasattr(os, "add_dll_directory") and sdk_bin.is_dir():
+        os.add_dll_directory(str(sdk_bin))
     try:
         import pyzed.sl as sl
     except ImportError as e:

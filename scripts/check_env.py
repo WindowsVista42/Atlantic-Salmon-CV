@@ -41,8 +41,9 @@ def _check_nvcc():
 
 
 def _check_pyzed():
-    import pyzed.sl as sl
+    from atlantic_salmon_cv.zed_io import _import_sl
 
+    sl = _import_sl()
     return True, f"ZED SDK {sl.Camera.get_sdk_version()}"
 
 
