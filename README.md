@@ -55,6 +55,17 @@ Run without an argument and use the Open button to browse. The first save asks f
 Each save writes four PNGs: `<recording>_<frame>_left.png` / `_right.png` (rectified, as the SDK uses for depth) and
 `<recording>_<frame>_unrect_left.png` / `_unrect_right.png` (raw, use these for calibration). Existing files are never overwritten.
 
+## Finding calibration frames
+
+Scan a recording for frames where the board is fully visible in both eyes, then review candidates y/n:
+
+```powershell
+uv run python scripts/scan_board.py "data/.../recording.svo2"          # once; writes outputs/board_scan/<name>.json
+uv run python scripts/review_candidates.py "data/.../recording.svo2"   # Y = save rectified + unrectified pair, N = skip, B = undo
+```
+
+The first accept asks for an output folder. Candidates are ordered so the next one differs most from what you already accepted.
+
 ## Stubs (not implemented yet)
 
 `scripts/calibrate_stereo.py`, `scripts/atlantic_salmon_cv/calibration.py`, `scripts/inspect_dataset.py`, `scripts/undistort_frames.py`.
