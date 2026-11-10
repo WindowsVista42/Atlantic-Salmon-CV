@@ -8,15 +8,23 @@ dependencies = [
     "numpy>=1.26",
     "opencv-python>=4.9",
     "dearpygui>=2.0",
+    "matplotlib>=3.10.9",
+    "tqdm>=4.70.1",
 ]
 
 # NOTE: pyzed is NOT on PyPI. Install it from the ZED SDK (see README):
-#   uv run python "C:\Program Files (x86)\ZED SDK\get_python_api.py"
-# The ZED SDK installer ships get_python_api.py, which downloads the matching wheel.
+#   uv run python scripts/install_pyzed.py
+# It wraps get_python_api.py (shipped with the ZED SDK), which downloads the matching wheel.
 
 [dependency-groups]
 dev = [
+    "ipykernel>=7.3.0",
+    "nbclient>=0.11.0",
+    "nbformat>=5.11.1",
+    "nbstripout>=0.9.1",
+    "pip>=26.3",
     "pytest>=8",
+    "requests>=2.34.2",
     "ruff>=0.6",
 ]
 
