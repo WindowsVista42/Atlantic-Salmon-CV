@@ -1,5 +1,7 @@
 """Minimal ZED recording player for picking frames to save (left + right, full resolution).
 
+Each save writes rectified and unrectified (`_unrect`) pairs. The preview shows the rectified views.
+
 Usage:
     uv run python scripts/frame_picker.py [path/to/recording.svo2]
 
@@ -21,7 +23,7 @@ import dearpygui.dearpygui as dpg
 import numpy as np
 
 from atlantic_salmon_cv.paths import DATA_DIR
-from atlantic_salmon_cv.zed_io import SvoReader
+from atlantic_salmon_cv.zed_io import CorruptedFrame, SvoReader
 
 EYE_W, EYE_H = 800, 450  # preview size per eye (letterboxed); saved files stay full resolution
 CACHE_SIZE = 32  # recent preview frames kept so stepping back and forth is instant
@@ -38,6 +40,7 @@ class FramePicker:
         self.saved = 0
         self._cache: OrderedDict[int, np.ndarray] = OrderedDict()
         self._modal_open = False
+        self._showing_corrupt = False
 
     # ---- loading / display -------------------------------------------------------------
     def open(self, path: Path) -> None:
@@ -73,7 +76,16 @@ class FramePicker:
         if not self.reader:
             return
         self.idx = max(0, min(self.reader.num_frames - 1, i))
-        img = self._preview(self.idx)
+        try:
+            img = self._preview(self.idx)
+            if self._showing_corrupt:  # clear only our own message, keep "Saved ..." etc.
+                dpg.set_value("status", "")
+            self._showing_corrupt = False
+        except CorruptedFrame:
+            self._showing_corrupt = True
+            dpg.set_value("status", f"Frame {self.idx} is corrupted in the recording (not shown, can't be saved)")
+            img = np.zeros((EYE_H, EYE_W * 2, 4), np.uint8)
+            img[..., 3] = 255
         dpg.set_value("tex", (img.astype(np.float32) / 255.0).ravel())
         dpg.set_value("slider", self.idx)
         dpg.set_value("pos", f"frame {self.idx} / {self.reader.num_frames - 1}   "
@@ -90,13 +102,21 @@ class FramePicker:
             self._save()
 
     def _save(self) -> None:
-        left, right = self.reader.read(self.idx)
         stem = f"{self.reader.path.stem}_{self.idx:06d}"
-        paths = [self.save_dir / f"{stem}_left.png", self.save_dir / f"{stem}_right.png"]
-        if any(p.exists() for p in paths):
+        # rectified (what the SDK uses for depth) and raw (what calibration needs)
+        images = {}
+        try:
+            for suffix, (left, right) in (("", self.reader.read(self.idx)),
+                                          ("_unrect", self.reader.read_unrectified(self.idx))):
+                images[self.save_dir / f"{stem}{suffix}_left.png"] = left
+                images[self.save_dir / f"{stem}{suffix}_right.png"] = right
+        except CorruptedFrame:
+            dpg.set_value("status", f"Frame {self.idx} is corrupted in the recording; not saved")
+            return
+        if any(p.exists() for p in images):
             dpg.set_value("status", f"Already saved: {stem}")
             return
-        for p, img in zip(paths, (left, right)):
+        for p, img in images.items():
             cv2.imwrite(str(p), img)
         self.saved += 1
         dpg.set_value("status", f"Saved {stem} -> {self.save_dir}  ({self.saved} this session)")
