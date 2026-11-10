@@ -14,12 +14,15 @@ uv sync
 
 ### Installing pyzed
 
-`pyzed` is not on PyPI. The ZED SDK ships a helper that downloads the matching wheel; run it with
-this project's interpreter so it installs into `.venv` (adjust the path to your SDK install):
+`pyzed` is not on PyPI. This wraps the helper that ships with the ZED SDK (it downloads the matching wheel and
+installs it into `.venv`; `requests` and `pip` are dev dependencies because the helper needs them) and then runs the
+environment check. Set `ZED_SDK_ROOT_DIR` if the SDK isn't in `C:\Program Files (x86)\ZED SDK`:
 
 ```powershell
-uv run python "C:\Program Files (x86)\ZED SDK\get_python_api.py"
+uv run python scripts/install_pyzed.py
 ```
+
+A plain `uv sync` uninstalls `pyzed` (it isn't in the lockfile), so rerun the script afterwards. `uv run` does not.
 
 Verify the install:
 
@@ -49,7 +52,8 @@ Run without an argument and use the Open button to browse. The first save asks f
 | Space | Play / pause |
 | S | Save current frame |
 
-Files are named `<recording>_<frame>_left.png` / `_right.png`; existing files are never overwritten.
+Each save writes four PNGs: `<recording>_<frame>_left.png` / `_right.png` (rectified, as the SDK uses for depth) and
+`<recording>_<frame>_unrect_left.png` / `_unrect_right.png` (raw, use these for calibration). Existing files are never overwritten.
 
 ## Stubs (not implemented yet)
 
