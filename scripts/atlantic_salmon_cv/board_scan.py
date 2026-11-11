@@ -126,3 +126,106 @@ def next_candidate(cands: list[dict], accepted: list[dict], decided_frames, widt
         return max(pool, key=lambda c: c["sharp"])
     acc = np.stack([_vec(a, width, height) for a in accepted])
     return max(pool, key=lambda c: np.linalg.norm(acc - _vec(c, width, height), axis=1).min())
+
+
+# ---- automatic selection for good image coverage -----------------------------------------------------------------
+
+def corner_cells(rec: dict, width: int, height: int, grid_cols: int) -> set[int]:
+    """Indices of the grid cells (grid_cols x rows, 16:9-style rows) that contain at least one board corner."""
+    rows = max(1, round(grid_cols * height / width))
+    pts = np.asarray(rec["left"], float)
+    ix = np.clip((pts[:, 0] / width * grid_cols).astype(int), 0, grid_cols - 1)
+    iy = np.clip((pts[:, 1] / height * rows).astype(int), 0, rows - 1)
+    return set((iy * grid_cols + ix).tolist())
+
+
+def cell_centre_radius(cell: int, width: int, height: int, grid_cols: int) -> float:
+    """Distance of a grid cell's centre from the image centre, 0 (centre) to 1 (corner)."""
+    rows = max(1, round(grid_cols * height / width))
+    gy, gx = divmod(cell, grid_cols)
+    x, y = (gx + 0.5) / grid_cols * width, (gy + 0.5) / rows * height
+    return float(np.hypot(x - width / 2, y - height / 2) / np.hypot(width / 2, height / 2))
+
+
+def select_frames(cands: list[dict], width: int, height: int, *, n_max: int = 40, n_min: int = 20,
+                  grid_cols: int = 32, min_new_cells: int = 3, tilt_weight: float = 2.0,
+                  tilt_mag_weight: float = 1.0, scale_weight: float = 1.0, edge_weight: float = 2.0,
+                  min_gap: int = 30, min_sharp_rel: float = 0.5) -> list[dict]:
+    """Pick frames that spread the board over the image without oversampling any one place.
+
+    Greedy. Each step takes the candidate with the best score:
+      new coverage   image-grid cells (grid_cols wide) with no corner yet that this frame adds; each cell counts
+                     1 + edge_weight x (its distance from the image centre, 0 at the centre .. 1 at the corner),
+                     so new coverage far from the centre is worth more
+      tilt           100 x tilt_weight x (how different its tilt (left/right, up/down perspective) is from the
+                     nearest chosen frame), plus 100 x tilt_mag_weight x its tilt size (prefers strongly tilted views)
+      distance       100 x scale_weight x |log board-size ratio| to the nearest chosen frame
+      sharpness      a small bonus (up to 1) for sharper frames
+    Frames within `min_gap` frames of a chosen one are skipped. Once the best frame adds fewer than
+    `min_new_cells` new cells, coverage is saturated: the pick stops if at least `n_min` frames are chosen,
+    otherwise it fills up to `n_min` with the most different frames (position, tilt, distance; plus the same
+    tilt-size and edge preferences).
+    cands: records with both eyes found. Returns [{"rec", "gain" (new cells), "phase" ("coverage"|"fill")}].
+    """
+    if not cands:
+        return []
+    med = float(np.median([c["sharp"] for c in cands]))
+    pool = [c for c in cands if c["sharp"] >= min_sharp_rel * med]
+    cells = {c["frame"]: corner_cells(c, width, height, grid_cols) for c in pool}
+    rad: dict[int, float] = {}
+    for cs in cells.values():
+        for cell in cs:
+            if cell not in rad:
+                rad[cell] = cell_centre_radius(cell, width, height, grid_cols)
+    tilt = {c["frame"]: np.array([c["tilt_x"], c["tilt_y"]]) for c in pool}
+    logw = {c["frame"]: float(np.log(c["w"])) for c in pool}
+    pos = {c["frame"]: np.array([c["cx"] / width, c["cy"] / height]) for c in pool}
+    centre_r = {c["frame"]: float(np.hypot(c["cx"] - width / 2, c["cy"] - height / 2) / np.hypot(width / 2, height / 2))
+                for c in pool}
+    chosen: list[dict] = []
+    covered: set[int] = set()
+    while len(chosen) < n_max:
+        taken = {s["rec"]["frame"] for s in chosen}
+        taken_arr = np.array(sorted(taken))
+        rest = [c for c in pool if c["frame"] not in taken
+                and (taken_arr.size == 0 or np.abs(taken_arr - c["frame"]).min() > min_gap)]
+        if not rest:
+            break
+        new = {c["frame"]: len(cells[c["frame"]] - covered) for c in rest}
+        new_w = {c["frame"]: sum(1.0 + edge_weight * rad[x] for x in cells[c["frame"]] - covered) for c in rest}
+        d_tilt, d_scale, d_pos = {}, {}, {}
+        for c in rest:
+            f = c["frame"]
+            if chosen:
+                d_tilt[f] = min(float(np.linalg.norm(tilt[s["rec"]["frame"]] - tilt[f])) for s in chosen)
+                d_scale[f] = min(abs(logw[s["rec"]["frame"]] - logw[f]) for s in chosen)
+                d_pos[f] = min(float(np.linalg.norm(pos[s["rec"]["frame"]] - pos[f])) for s in chosen)
+            else:
+                d_tilt[f] = d_scale[f] = d_pos[f] = 0.0
+        tilt_terms = {f: 100.0 * tilt_weight * d_tilt[f] + 100.0 * scale_weight * d_scale[f]
+                      + 100.0 * tilt_mag_weight * float(np.linalg.norm(tilt[f])) for f in new}
+        if max(new.values()) >= min_new_cells or not chosen:
+            pick = max(rest, key=lambda c: new_w[c["frame"]] + tilt_terms[c["frame"]]
+                       + min(c["sharp"] / med, 2.0) / 2.0)
+            phase = "coverage"
+        elif len(chosen) < n_min:
+            pick = max(rest, key=lambda c: 30.0 * d_pos[c["frame"]] + tilt_terms[c["frame"]]
+                       + 10.0 * edge_weight * centre_r[c["frame"]])
+            phase = "fill"
+        else:
+            break
+        chosen.append({"rec": pick, "gain": new[pick["frame"]], "phase": phase})
+        covered |= cells[pick["frame"]]
+    return chosen
+
+
+def coverage_stats(recs: list[dict], width: int, height: int, grid_cols: int = 32) -> dict:
+    """Fraction of the image area inside any board's bounding box, and the grid cells containing corners."""
+    mask = np.zeros((height, width), bool)
+    cells: set[int] = set()
+    for r in recs:
+        x0, y0, x1, y1 = (int(round(v)) for v in r["bbox"])
+        mask[max(y0, 0):y1 + 1, max(x0, 0):x1 + 1] = True
+        cells |= corner_cells(r, width, height, grid_cols)
+    rows = max(1, round(grid_cols * height / width))
+    return {"area_frac": float(mask.mean()), "cells": len(cells), "cells_total": grid_cols * rows}

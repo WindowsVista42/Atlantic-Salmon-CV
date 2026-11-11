@@ -108,6 +108,31 @@ class SvoReader:
         self._cam.retrieve_measure(depth, sl.MEASURE.DEPTH)
         return depth.get_data().copy()
 
+    def export_png_pairs(self, index: int, out_dir: Path) -> str:
+        """Save rectified (`<rec>_<frame>_{left,right}.png`) and raw (`..._unrect_{left,right}.png`) pairs.
+
+        Returns "saved", or "exists" if any of the four files is already there (nothing is overwritten)."""
+        stem = f"{self.path.stem}_{index:06d}"
+        images = {}
+        for suffix, (left, right) in (("", self.read(index)), ("_unrect", self.read_unrectified(index))):
+            images[Path(out_dir) / f"{stem}{suffix}_left.png"] = left
+            images[Path(out_dir) / f"{stem}{suffix}_right.png"] = right
+        if any(p.exists() for p in images):
+            return "exists"
+        import cv2
+        for p, img in images.items():
+            cv2.imwrite(str(p), img)
+        return "saved"
+
+    def read_xyz(self, index: int) -> np.ndarray:
+        """Point cloud (H, W, 3) float32 in mm for the rectified left view (x right, y down, z forward,
+        left camera frame); NaN/inf where invalid. Needs depth_mode != "NONE"."""
+        sl = self._sl
+        self._grab(index)
+        xyz = sl.Mat()
+        self._cam.retrieve_measure(xyz, sl.MEASURE.XYZ)
+        return xyz.get_data()[:, :, :3].copy()
+
     def calibration(self) -> dict:
         """Calibration the SDK is using right now, raw (unrectified) and rectified, in mm / pixels.
 
