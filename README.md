@@ -66,6 +66,33 @@ uv run python scripts/review_candidates.py "data/.../recording.svo2"   # Y = sav
 
 The first accept asks for an output folder. Candidates are ordered so the next one differs most from what you already accepted.
 
+### Depth as a point cloud
+
+Scrub a recording like in the frame picker and see the SDK's depth (NEURAL by default) as a colour point cloud. Tick **Live 3D** (or press
+L) and a 3D window opens and follows the scrub or playback (Space): depth is computed in a background thread, the newest frame wins if
+you move faster than depth can run, and the 3D window keeps the view you rotated to. D makes a one-off cloud for the current frame,
+saved as `outputs/pointclouds/<recording>_<frame>.ply` and opened in its own window.
+
+The window starts on the factory calibration. **Load calibration...** opens an OpenCV calibration YAML (see below for the format), **Use factory** goes back;
+switching keeps your frame, and the line under the buttons shows what the SDK reports (focal length, baseline, lens model). If the SDK refuses a file it
+says so and keeps the previous calibration.
+
+```powershell
+uv run python scripts/pointcloud_viewer.py "data/.../recording.svo2" [--depth-mode NEURAL] [--calibration file.yml]
+uv run python scripts/view_pointcloud.py outputs/pointclouds/<name>.ply        # reopen a saved cloud
+```
+
+### Automatic selection
+
+`scripts/auto_select_frames.py` picks frames from the scan automatically so the board covers as much of the image as
+possible without oversampling any one spot, and shows the result in a window: parameters (change and press Run),
+a coverage map, a scrollable list of the picked frames (tick/untick, click to preview) and an export button.
+
+```powershell
+uv run python scripts/auto_select_frames.py "data/.../recording.svo2"
+uv run python scripts/auto_select_frames.py "data/.../recording.svo2" --headless --export-dir data/auto_calib   # no window
+```
+
 ## Stubs (not implemented yet)
 
 `scripts/calibrate_stereo.py`, `scripts/atlantic_salmon_cv/calibration.py`, `scripts/inspect_dataset.py`, `scripts/undistort_frames.py`.
