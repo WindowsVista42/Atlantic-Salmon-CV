@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fish point cloud viewer</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; }
+  #hud { position: fixed; left: 10px; top: 10px; max-width: 70ch; color: #bbb; font: 13px/1.4 system-ui, sans-serif;
+         white-space: pre-wrap; pointer-events: none; }
+</style>
+<script>
+  // three.js version: default 0.160.0, or ?three=x.y.z to try another one from the jsDelivr CDN
+  (function () {
+    const asked = new URLSearchParams(location.search).get('three');
+    const v = asked && /^\d+\.\d+\.\d+$/.test(asked) ? asked : '0.160.0';
+    const m = document.createElement('script');
+    m.type = 'importmap';
+    m.textContent = JSON.stringify({ imports: {
+      'three': 'https://cdn.jsdelivr.net/npm/three@' + v + '/build/three.module.js',
+      'three/addons/': 'https://cdn.jsdelivr.net/npm/three@' + v + '/examples/jsm/'
+    } });
+    document.head.appendChild(m);
+  })();
+</script>
+</head>
+<body>
+<div id="hud">loading...</div>
+<script type="module" src="app.js"></script>
+</body>
+</html>

@@ -82,6 +82,23 @@ uv run python scripts/pointcloud_viewer.py "data/.../recording.svo2" [--depth-mo
 uv run python scripts/view_pointcloud.py outputs/pointclouds/<name>.ply        # reopen a saved cloud
 ```
 
+### WebXR point cloud viewer (Quest or desktop browser)
+
+A server on this PC reads a recording, computes depth with the SDK, and sends point clouds to a three.js page that shows
+a random frame at 1:1 scale on a black background and swaps it every few seconds. The data stays on the PC.
+
+```powershell
+uv run python scripts/xr_server_gui.py [recording.svo2] [--calibration file.yml]
+```
+
+Choose the recording, calibration, depth mode, frame range and point filter in the window, then **Start server**. Changing a
+setting while it runs updates the pages. It lists the URLs: on the Quest open the `https://<PC address>:8443/` one and accept
+the one-time certificate warning (a self-signed certificate for the PC's LAN addresses is made with the `openssl` that ships
+with Git, in `outputs/xr_server/`; WebXR needs HTTPS on any device other than the PC itself); on the PC
+`http://localhost:8000/` also works, with mouse orbit when no headset is connected. In a headset: ENTER VR, trigger = next
+frame, grip = put the cloud back in front of you. Allow Python through the Windows firewall on private networks when asked.
+The page loads three.js 0.160.0 from the jsDelivr CDN, so the viewing device needs internet access.
+
 ### Automatic selection
 
 `scripts/auto_select_frames.py` picks frames from the scan automatically so the board covers as much of the image as
