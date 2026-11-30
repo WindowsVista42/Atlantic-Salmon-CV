@@ -14,12 +14,15 @@ uv sync
 
 ### Installing pyzed
 
-`pyzed` is not on PyPI. The ZED SDK ships a helper that downloads the matching wheel; run it with
-this project's interpreter so it installs into `.venv` (adjust the path to your SDK install):
+`pyzed` is not on PyPI. This wraps the helper that ships with the ZED SDK (it downloads the matching wheel and
+installs it into `.venv`; `requests` and `pip` are dev dependencies because the helper needs them) and then runs the
+environment check. Set `ZED_SDK_ROOT_DIR` if the SDK isn't in `C:\Program Files (x86)\ZED SDK`:
 
 ```powershell
-uv run python "C:\Program Files (x86)\ZED SDK\get_python_api.py"
+uv run python scripts/install_pyzed.py
 ```
+
+A plain `uv sync` uninstalls `pyzed` (it isn't in the lockfile), so rerun the script afterwards. `uv run` does not.
 
 Verify the install:
 
@@ -49,7 +52,46 @@ Run without an argument and use the Open button to browse. The first save asks f
 | Space | Play / pause |
 | S | Save current frame |
 
-Files are named `<recording>_<frame>_left.png` / `_right.png`; existing files are never overwritten.
+Each save writes four PNGs: `<recording>_<frame>_left.png` / `_right.png` (rectified, as the SDK uses for depth) and
+`<recording>_<frame>_unrect_left.png` / `_unrect_right.png` (raw, use these for calibration). Existing files are never overwritten.
+
+## Finding calibration frames
+
+Scan a recording for frames where the board is fully visible in both eyes, then review candidates y/n:
+
+```powershell
+uv run python scripts/scan_board.py "data/.../recording.svo2"          # once; writes outputs/board_scan/<name>.json
+uv run python scripts/review_candidates.py "data/.../recording.svo2"   # Y = save rectified + unrectified pair, N = skip, B = undo
+```
+
+The first accept asks for an output folder. Candidates are ordered so the next one differs most from what you already accepted.
+
+### Depth as a point cloud
+
+Scrub a recording like in the frame picker and see the SDK's depth (NEURAL by default) as a colour point cloud. Tick **Live 3D** (or press
+L) and a 3D window opens and follows the scrub or playback (Space): depth is computed in a background thread, the newest frame wins if
+you move faster than depth can run, and the 3D window keeps the view you rotated to. D makes a one-off cloud for the current frame,
+saved as `outputs/pointclouds/<recording>_<frame>.ply` and opened in its own window.
+
+The window starts on the factory calibration. **Load calibration...** opens an OpenCV calibration YAML (see below for the format), **Use factory** goes back;
+switching keeps your frame, and the line under the buttons shows what the SDK reports (focal length, baseline, lens model). If the SDK refuses a file it
+says so and keeps the previous calibration.
+
+```powershell
+uv run python scripts/pointcloud_viewer.py "data/.../recording.svo2" [--depth-mode NEURAL] [--calibration file.yml]
+uv run python scripts/view_pointcloud.py outputs/pointclouds/<name>.ply        # reopen a saved cloud
+```
+
+### Automatic selection
+
+`scripts/auto_select_frames.py` picks frames from the scan automatically so the board covers as much of the image as
+possible without oversampling any one spot, and shows the result in a window: parameters (change and press Run),
+a coverage map, a scrollable list of the picked frames (tick/untick, click to preview) and an export button.
+
+```powershell
+uv run python scripts/auto_select_frames.py "data/.../recording.svo2"
+uv run python scripts/auto_select_frames.py "data/.../recording.svo2" --headless --export-dir data/auto_calib   # no window
+```
 
 ## Stubs (not implemented yet)
 

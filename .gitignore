@@ -21,3 +21,6 @@ outputs/*
 *.mp4
 *.avi
 *.mkv
+
+# Jupyter
+.ipynb_checkpoints/
