@@ -25,6 +25,7 @@ import dearpygui.dearpygui as dpg
 from atlantic_salmon_cv.paths import DATA_DIR, OUTPUTS_DIR
 from atlantic_salmon_cv.xr_server import Engine, Settings, XrServer
 
+NEW_SESSION = "(new session)"
 DEPTH_MODES = ["NEURAL", "NEURAL_LIGHT", "NEURAL_PLUS", "ULTRA", "QUALITY", "PERFORMANCE"]
 
 
@@ -36,12 +37,14 @@ class App:
         self.calibration = calibration
         self.depth_mode = depth_mode
         self._modal_open = False
+        self._session_names: list[str] | None = None
 
     # ---- settings -> engine -------------------------------------------------------------------------------------------
     def settings(self) -> Settings:
         return Settings(svo=self.svo, calibration=self.calibration, depth_mode=dpg.get_value("depth_mode"),
                         frame_lo=dpg.get_value("lo"), frame_hi=dpg.get_value("hi"), stride=dpg.get_value("stride"),
-                        min_mm=dpg.get_value("min_mm"), max_mm=dpg.get_value("max_mm"), interval_s=dpg.get_value("interval"))
+                        min_mm=dpg.get_value("min_mm"), max_mm=dpg.get_value("max_mm"), interval_s=dpg.get_value("interval"),
+                        skip=dpg.get_value("skip"), prefetch=dpg.get_value("prefetch"))
 
     def apply(self, *_) -> None:
         """Push the widgets' values to the engine (reopens the reader if the recording, calibration or depth mode changed)."""
@@ -71,6 +74,18 @@ class App:
     def _use_factory(self) -> None:
         self.calibration = None
         self.apply()
+
+    def _on_resume(self, _s, value) -> None:
+        self.engine.resume_name = None if value == NEW_SESSION else value
+
+    def _sync_sessions(self) -> None:
+        names = self.engine.annotations.list_sessions()
+        if names != self._session_names:
+            self._session_names = names
+            dpg.configure_item("resume", items=[NEW_SESSION] + names)
+        want = self.engine.resume_name or NEW_SESSION                   # "start" consumes the choice
+        if dpg.get_value("resume") != want:
+            dpg.set_value("resume", want)
 
     # ---- start / stop -------------------------------------------------------------------------------------------------
     def start(self) -> None:
@@ -102,6 +117,11 @@ class App:
         last = f"; last frame {e.last['idx']}: {e.last['points']:,} points, {e.last['bytes'] / 1024:.0f} KB, {e.last['secs']:.2f} s" if e.last else ""
         clients = e.clients()
         dpg.set_value("clients", f"frames served: {e.served}{last}\npages connected (last 30 s): {', '.join(clients) if clients else 'none'}")
+        a = e.session_summary()
+        dpg.set_value("annotation", f"session {a['name']}: {len(a['labeled'])} frames labeled, "
+                                    f"{sum(n for _, n in a['labeled'])} fish\n{a['path']}" if a["active"] else "no annotation session open")
+        dpg.configure_item("interval", enabled=not a["active"])          # frames only swap by themselves while viewing
+        self._sync_sessions()
 
     def close(self) -> None:
         self.server.stop()
@@ -140,6 +160,12 @@ class App:
             dpg.add_slider_float(label="farthest (mm)", tag="max_mm", default_value=3000.0, min_value=300.0, max_value=10000.0, width=200, callback=self.apply)
             dpg.add_slider_float(label="seconds per frame", tag="interval", default_value=7.0, min_value=2.0, max_value=60.0, width=200, callback=self.apply)
             dpg.add_separator()
+            dpg.add_text("Annotation (the session is started and ended from the headset, with the left grip):", color=(150, 150, 150))
+            dpg.add_slider_int(label="jump size N (frames)", tag="skip", default_value=30, min_value=1, max_value=600, width=200, callback=self.apply)
+            dpg.add_slider_int(label="prefetch +-k frames", tag="prefetch", default_value=2, min_value=0, max_value=8, width=200, callback=self.apply)
+            dpg.add_combo([NEW_SESSION], label="next session", tag="resume", default_value=NEW_SESSION, width=260, callback=self._on_resume)
+            dpg.add_text("", tag="annotation", color=(255, 220, 120), wrap=700)
+            dpg.add_separator()
             with dpg.group(horizontal=True):
                 dpg.add_button(label="Start server", tag="start_btn", callback=self.start)
                 dpg.add_button(label="Stop server", tag="stop_btn", callback=self.stop, enabled=False)
@@ -167,7 +193,7 @@ def main() -> None:
     dpg.create_context()
     app = App(args.svo, args.calibration, args.depth_mode)
     app.build()
-    dpg.create_viewport(title="WebXR point cloud server", width=760, height=640)
+    dpg.create_viewport(title="WebXR point cloud server", width=760, height=760)
     dpg.setup_dearpygui()
     dpg.set_primary_window("main", True)
     dpg.show_viewport()

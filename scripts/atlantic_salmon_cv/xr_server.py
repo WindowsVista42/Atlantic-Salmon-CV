@@ -9,9 +9,16 @@ Pieces:
              certificate (needed by the Quest, which is another host); both serve the static page in scripts/xr_web
              and the API below
 
-API (all GET):
-  /api/info        JSON: state, message, version, recording and frame range, rectified left K, swap interval
-  /api/frame/<i>   binary point cloud of frame i; 503 while the engine is opening, 409 if settings changed (reload info)
+API:
+  GET  /api/info              JSON: state, message, version, recording and frame range, rectified left K, swap interval,
+                              jump size, open annotation session
+  GET  /api/frame/<i>         binary point cloud of frame i; 503 while the engine is opening, 409 if settings changed
+                              (reload info). ?prefetch=1 also queues the neighbouring frames (see Engine._plan_prefetch_locked)
+  GET  /api/session           annotation session summary: active, name, [[frame, n_fish], ...] of the labeled frames
+  POST /api/session/start     open a new session (or resume the one chosen in the GUI / {"name": ...}); POST /api/session/end
+  GET  /api/labels/<i>        labels of frame i of the open session (404 if none)
+  PUT  /api/labels/<i>        {"status": "empty"} or {"fish": [{"kps": [[x,y,z]|null, x4]}]} (mm, ZED frame); the labels
+                              file format is in annotations.py
 
 Frame binary layout (little endian):
   16 bytes   magic b"PCL1", uint32 n_points, uint32 frame_index, uint32 version
@@ -40,6 +47,7 @@ from urllib.parse import unquote, urlsplit
 
 import numpy as np
 
+from atlantic_salmon_cv.annotations import AnnotationStore, SessionError
 from atlantic_salmon_cv.paths import OUTPUTS_DIR
 from atlantic_salmon_cv.pointcloud import build_cloud
 from atlantic_salmon_cv.zed_io import CorruptedFrame, SvoReader
@@ -49,7 +57,7 @@ log = logging.getLogger("xr")      # the GUI script sends this to stdout; silent
 WEB_DIR = Path(__file__).resolve().parents[1] / "xr_web"
 CERT_DIR = OUTPUTS_DIR / "xr_server"
 MAGIC = b"PCL1"
-CACHE_SIZE = 24
+CACHE_SIZE = 40                             # about 2 MB per frame at stride 2
 FRAME_TIMEOUT_S = 600.0
 MIME = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".mjs": "text/javascript; charset=utf-8",
         ".css": "text/css; charset=utf-8", ".json": "application/json", ".svg": "image/svg+xml"}
@@ -66,6 +74,8 @@ class Settings:
     min_mm: float = 200.0
     max_mm: float = 3000.0
     interval_s: float = 7.0                 # how long a page shows a frame before swapping
+    skip: int = 30                          # annotation: frames the "jump" input moves by (N)
+    prefetch: int = 2                       # annotation: frames either side of the current one to render in the background (k)
 
     def reader_key(self) -> tuple:
         """The settings that need the SDK reader reopened when they change."""
@@ -95,8 +105,12 @@ def decode_cloud(data: bytes) -> tuple[np.ndarray, np.ndarray, int, int]:
 class Engine:
     """Settings + the SDK reader (owned by one worker thread) + a small frame cache."""
 
-    def __init__(self, reader_factory=None):
+    def __init__(self, reader_factory=None, annotation_root: Path | None = None):
         self._factory = reader_factory or _default_factory
+        self.annotations = AnnotationStore(annotation_root)
+        self.resume_name: str | None = None     # session the next "start" resumes (chosen in the GUI); None = a new one
+        self._prefetch: list[int] = []          # frames to render when no page is waiting, most wanted first
+        self._bad: set[int] = set()             # frames that failed to decode, not retried by prefetch
         self._lock = threading.RLock()
         self._settings = Settings()
         self._wanted_key: tuple | None = None
@@ -132,6 +146,8 @@ class Engine:
         if thread is None:
             return
         log.info("engine: stopping (waiting for the worker to close the reader)")
+        if self.annotations.active:
+            self.annotations.end()
         self._jobs.put(("stop",))
         thread.join(timeout=120)
         log.info("engine: stopped")
@@ -150,7 +166,13 @@ class Engine:
             self._settings = new
             self.version += 1
             self._cache.clear()
+            self._prefetch = []
+            self._bad.clear()
             changed = {k: getattr(new, k) for k in new.__dataclass_fields__ if getattr(new, k) != getattr(old, k)}
+            if self.annotations.active and new.reader_key() != old.reader_key():
+                log.warning("annotation: the recording, calibration or depth mode changed, so session %s is closed "
+                            "(its 3D points belong to the old settings)", self.annotations.name)
+                self.annotations.end()
             if changed:
                 log.info("settings changed -> version %d: %s", self.version,
                          ", ".join(f"{k}={v.name if isinstance(v, Path) else v}" for k, v in changed.items()))
@@ -182,14 +204,46 @@ class Engine:
         return {"svo": s.svo.name, "calibration": s.calibration.name if s.calibration else "factory", "depth_mode": s.depth_mode,
                 "width": r["width"], "height": r["height"], "fps": r["fps"], "num_frames": r["num_frames"],
                 "frame_lo": lo, "frame_hi": hi, "stride": s.stride, "min_mm": s.min_mm, "max_mm": s.max_mm,
-                "interval_s": s.interval_s, "K": r["K"], "baseline_mm": r["baseline_mm"]}
+                "interval_s": s.interval_s, "skip": max(1, s.skip), "prefetch": s.prefetch, "K": r["K"],
+                "baseline_mm": r["baseline_mm"]}
 
     def info(self) -> dict:
         with self._lock:
-            out = {"state": self.state, "message": self.message, "version": self.version}
+            out = {"state": self.state, "message": self.message, "version": self.version, "session": self.annotations.name}
             if self.state == "ready" and self._info is not None:
                 out.update(self._info)
             return out
+
+    # ---- annotation sessions ---------------------------------------------------------------------------------------------
+    def start_session(self, name: str | None = None) -> dict:
+        with self._lock:
+            if self.state != "ready" or self._reader_info is None:
+                raise SessionError(503, f"cannot start a session yet: {self.message}")
+            s, r = self._settings, self._reader_info
+            meta = {"svo": str(s.svo), "calibration": str(s.calibration) if s.calibration else "factory", "depth_mode": s.depth_mode,
+                    "width": r["width"], "height": r["height"], "fps": r["fps"], "num_frames": r["num_frames"], "K": r["K"],
+                    "baseline_mm": r["baseline_mm"],
+                    "units": "mm, ZED rectified left camera frame: x right, y down, z forward"}
+            out = self.annotations.start(meta, name or self.resume_name)
+            self.resume_name = None
+            return out
+
+    def end_session(self) -> dict:
+        return self.annotations.end()
+
+    def session_summary(self) -> dict:
+        return self.annotations.summary()
+
+    def get_labels(self, idx: int) -> dict | None:
+        return self.annotations.get(idx)
+
+    def put_labels(self, idx: int, body: dict) -> dict:
+        with self._lock:
+            if self._reader_info is None:
+                raise SessionError(503, self.message)
+            if not 0 <= idx < self._reader_info["num_frames"]:
+                raise SessionError(404, f"frame {idx} is outside the recording")
+            return self.annotations.put(idx, body, self._reader_info["K"])
 
     # ---- clients / stats ----------------------------------------------------------------------------------------------
     def touch(self, ip: str) -> None:
@@ -202,13 +256,44 @@ class Engine:
             return sorted(ip for ip, t in self._clients.items() if now - t <= window_s)
 
     # ---- frames --------------------------------------------------------------------------------------------------------
-    def get_frame(self, idx: int, timeout: float = FRAME_TIMEOUT_S) -> tuple[int, bytes | str]:
-        """(HTTP status, body): 200 with the binary frame, otherwise a text message."""
+    def _plan_prefetch_locked(self, idx: int) -> None:
+        """Frames to render in the background while the page shows `idx`: the next frame and the +N jump first (the moves
+        you make most), then -1 and -N, then idx +/- 2..k. Pages' own requests always go first; these only fill idle time."""
+        s, info = self._settings, self._info
+        n, k = max(1, s.skip), max(0, s.prefetch)
+        order = [idx + 1, idx + n, idx - 1, idx - n]
+        for d in range(2, k + 1):
+            order += [idx + d, idx - d]
+        if k == 0:
+            order = []
+        seen: set[int] = {idx}
+        plan = []
+        for j in order:
+            if info["frame_lo"] <= j <= info["frame_hi"] and j not in seen and j not in self._cache and j not in self._bad:
+                seen.add(j)
+                plan.append(j)
+        self._prefetch = plan
+
+    def _next_prefetch(self) -> tuple[int, int] | None:
+        with self._lock:
+            if self.state != "ready":
+                return None
+            while self._prefetch:
+                idx = self._prefetch.pop(0)
+                if idx not in self._cache:
+                    return idx, self.version
+            return None
+
+    def get_frame(self, idx: int, timeout: float = FRAME_TIMEOUT_S, prefetch: bool = False) -> tuple[int, bytes | str]:
+        """(HTTP status, body): 200 with the binary frame, otherwise a text message. prefetch=True also plans the
+        neighbouring frames for the worker's idle time."""
         with self._lock:
             if self.state != "ready" or self._info is None:
                 return 503, self.message
             if not 0 <= idx < self._info["num_frames"]:
                 return 404, f"frame {idx} is outside 0..{self._info['num_frames'] - 1}"
+            if prefetch:
+                self._plan_prefetch_locked(idx)
             hit = self._cache.get(idx)
             if hit is not None:
                 self._cache.move_to_end(idx)
@@ -221,7 +306,7 @@ class Engine:
             return 504, "depth timed out"
         return box["result"]
 
-    def _render(self, reader, idx: int, version: int, queued: float) -> tuple[int, bytes | str]:
+    def _render(self, reader, idx: int, version: int, queued: float, prefetch: bool = False) -> tuple[int, bytes | str]:
         with self._lock:
             if version != self.version:
                 log.info("frame %d: dropped, settings changed since the request (version %d -> %d)", idx, version, self.version)
@@ -236,9 +321,13 @@ class Engine:
             xyz = reader.read_xyz(idx)
         except CorruptedFrame as e:
             log.warning("frame %d: %s", idx, e)
+            with self._lock:
+                self._bad.add(idx)
             return 422, str(e)
         except Exception as e:
             log.error("frame %d: depth failed: %s: %s", idx, type(e).__name__, e)
+            with self._lock:
+                self._bad.add(idx)
             return 500, f"depth failed at frame {idx}: {type(e).__name__}: {e}"
         t2 = time.time()
         pts, rgb = build_cloud(xyz, rect, min_mm=s.min_mm, max_mm=s.max_mm, stride=s.stride)
@@ -249,17 +338,24 @@ class Engine:
                 self._cache[idx] = data
                 if len(self._cache) > CACHE_SIZE:
                     self._cache.popitem(last=False)
-            self.served += 1
-            self.last = {"idx": idx, "points": len(pts), "secs": t3 - t0, "bytes": len(data)}
-        log.info("frame %d: %s points, %.0f KB | waited %.2fs in queue, seek+decode %.2fs, depth %.2fs, cloud+encode %.2fs",
-                 idx, f"{len(pts):,}", len(data) / 1024, t0 - queued, t1 - t0, t2 - t1, t3 - t2)
+            if not prefetch:
+                self.served += 1
+                self.last = {"idx": idx, "points": len(pts), "secs": t3 - t0, "bytes": len(data)}
+        log.info("%s %d: %s points, %.0f KB | waited %.2fs in queue, seek+decode %.2fs, depth %.2fs, cloud+encode %.2fs",
+                 "prefetch" if prefetch else "frame", idx, f"{len(pts):,}", len(data) / 1024, t0 - queued, t1 - t0, t2 - t1, t3 - t2)
         return 200, data
 
     def _loop(self) -> None:
         reader = None
         try:
             while True:
-                job = self._jobs.get()
+                try:
+                    job = self._jobs.get(timeout=0.05 if self._prefetch else None)
+                except queue.Empty:                     # nobody is waiting: render the next wanted neighbour frame
+                    wanted = self._next_prefetch()
+                    if wanted is not None and reader is not None:
+                        self._render(reader, wanted[0], wanted[1], time.time(), prefetch=True)
+                    continue
                 kind = job[0]
                 if kind == "stop":
                     break
@@ -310,7 +406,9 @@ class Engine:
                                      info["baseline_mm"], self._info["frame_lo"], self._info["frame_hi"])
                 elif kind == "frame":
                     _, idx, version, box = job
-                    box["result"] = self._render(reader, idx, version, box["queued"])
+                    with self._lock:
+                        hit = self._cache.get(idx) if version == self.version else None     # prefetch may have rendered it meanwhile
+                    box["result"] = (200, hit) if hit is not None else self._render(reader, idx, version, box["queued"])
                     box["event"].set()
         finally:
             if reader is not None:
@@ -345,35 +443,84 @@ def make_handler(engine: Engine):
                 pass                                             # the page gave up on this request
 
         def do_GET(self) -> None:
+            self._dispatch("GET")
+
+        def do_POST(self) -> None:
+            self._dispatch("POST")
+
+        def do_PUT(self) -> None:
+            self._dispatch("PUT")
+
+        def _dispatch(self, method: str) -> None:
             t0 = time.time()
             self._code, self._size = 0, 0
             try:
-                self._route()
+                self._route(method)
+            except SessionError as e:
+                self._send(e.code, str(e).encode(), "text/plain; charset=utf-8")
             finally:
                 scheme = "https" if isinstance(self.request, ssl.SSLSocket) else "http"
-                log.info("%s %s GET %s -> %d, %.0f KB, %.2fs", scheme, self.client_address[0], unquote(self.path), self._code,
+                log.info("%s %s %s %s -> %d, %.0f KB, %.2fs", scheme, self.client_address[0], method, unquote(self.path), self._code,
                          self._size / 1024, time.time() - t0)
 
-        def _route(self) -> None:
-            path = unquote(urlsplit(self.path).path)
+        def _json_body(self) -> dict:
+            n = int(self.headers.get("Content-Length") or 0)
+            if n > 1 << 20:
+                self.close_connection = True
+                raise SessionError(413, "body too large")
+            raw = self.rfile.read(n) if n else b""
+            try:
+                return json.loads(raw) if raw else {}
+            except ValueError:
+                raise SessionError(400, "body is not valid JSON")
+
+        def _json(self, obj, code: int = 200) -> None:
+            self._send(code, json.dumps(obj).encode(), "application/json")
+
+        def _route(self, method: str) -> None:
+            parsed = urlsplit(self.path)
+            path = unquote(parsed.path)
             engine.touch(self.client_address[0])
-            if path == "/api/info":
-                return self._send(200, json.dumps(engine.info()).encode(), "application/json")
-            if path.startswith("/api/frame/"):
-                try:
-                    idx = int(path.rsplit("/", 1)[1])
-                except ValueError:
-                    return self._send(400, b"bad frame index", "text/plain")
-                code, body = engine.get_frame(idx)
-                if code == 200:
-                    return self._send(200, body, "application/octet-stream")
-                return self._send(code, str(body).encode(), "text/plain; charset=utf-8")
+            if path.startswith("/api/"):
+                return self._route_api(method, path, parsed.query)
+            if method != "GET":
+                return self._send(405, b"method not allowed", "text/plain")
             rel = "index.html" if path in ("", "/") else path.lstrip("/")
             file = (WEB_DIR / rel).resolve()
             if not file.is_relative_to(WEB_DIR.resolve()) or not file.is_file():
                 return self._send(404, b"not found", "text/plain")
             ctype = MIME.get(file.suffix.lower()) or mimetypes.guess_type(file.name)[0] or "application/octet-stream"
             self._send(200, file.read_bytes(), ctype)
+
+        def _route_api(self, method: str, path: str, query: str) -> None:
+            if method == "GET" and path == "/api/info":
+                return self._json(engine.info())
+            if method == "GET" and path.startswith("/api/frame/"):
+                try:
+                    idx = int(path.rsplit("/", 1)[1])
+                except ValueError:
+                    return self._send(400, b"bad frame index", "text/plain")
+                code, body = engine.get_frame(idx, prefetch="prefetch=1" in query.split("&"))
+                if code == 200:
+                    return self._send(200, body, "application/octet-stream")
+                return self._send(code, str(body).encode(), "text/plain; charset=utf-8")
+            if method == "GET" and path == "/api/session":
+                return self._json(engine.session_summary())
+            if method == "POST" and path == "/api/session/start":
+                name = self._json_body().get("name")
+                return self._json(engine.start_session(name if isinstance(name, str) and name else None))
+            if method == "POST" and path == "/api/session/end":
+                return self._json(engine.end_session())
+            if path.startswith("/api/labels/") and method in ("GET", "PUT"):
+                try:
+                    idx = int(path.rsplit("/", 1)[1])
+                except ValueError:
+                    return self._send(400, b"bad frame index", "text/plain")
+                if method == "GET":
+                    rec = engine.get_labels(idx)
+                    return self._send(404, b"no labels for this frame", "text/plain") if rec is None else self._json(rec)
+                return self._json(engine.put_labels(idx, self._json_body()))
+            self._send(404, b"unknown API call", "text/plain")
 
     return Handler
 

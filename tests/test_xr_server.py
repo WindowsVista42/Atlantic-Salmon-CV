@@ -10,6 +10,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from atlantic_salmon_cv.annotations import SessionError
 from atlantic_salmon_cv.xr_server import Engine, Settings, XrServer, decode_cloud, encode_cloud, ensure_certificate, _find_openssl
 from atlantic_salmon_cv.zed_io import CorruptedFrame
 
@@ -57,10 +58,10 @@ def wait_for(engine: Engine, state: str, timeout: float = 5.0) -> None:
 
 
 @pytest.fixture
-def engine():
+def engine(tmp_path):
     FakeReader.opened = []
-    e = Engine(reader_factory=FakeReader)
-    e.configure(Settings(svo=Path("fake.svo2"), stride=2))
+    e = Engine(reader_factory=FakeReader, annotation_root=tmp_path / "annotations")
+    e.configure(Settings(svo=Path("fake.svo2"), stride=2, skip=10, prefetch=2))
     e.start()
     wait_for(e, "ready")
     yield e
@@ -133,6 +134,138 @@ def test_missing_pyzed_is_reported_not_hung():
     wait_for(e, "error")
     assert "pyzed is not installed" in e.message
     e.stop()
+
+
+def wait_cached(engine: Engine, frames, timeout: float = 5.0) -> None:
+    t0 = time.time()
+    while not set(frames) <= set(engine._cache):
+        assert time.time() - t0 < timeout, f"frames still missing from the cache: {sorted(set(frames) - set(engine._cache))}"
+        time.sleep(0.01)
+
+
+def test_prefetch_renders_neighbours_in_the_background(engine):
+    assert engine.get_frame(50, prefetch=True)[0] == 200
+    wait_cached(engine, [51, 60, 49, 40, 52, 48])                    # +1, +N, -1, -N, then +-2 (k=2, N=10)
+    assert 53 not in engine._cache and 47 not in engine._cache       # beyond k
+    served = engine.served
+    assert engine.get_frame(51)[0] == 200 and engine.served == served    # a prefetched frame is a cache hit
+
+
+def test_prefetch_order_and_bounds(engine):
+    with engine._lock:
+        engine._plan_prefetch_locked(1)
+        assert engine._prefetch == [2, 11, 0, 3]                     # -1 -> 0 is valid, -N and -2 fall below the recording
+        engine._plan_prefetch_locked(99)
+        assert engine._prefetch == [98, 89, 97]                      # +1, +N, +2 are past the end
+
+
+def test_no_prefetch_without_the_flag(engine):
+    engine.get_frame(20)
+    time.sleep(0.3)
+    assert set(engine._cache) == {20}
+
+
+def test_session_lifecycle_and_labels(engine):
+    assert engine.session_summary()["active"] is False
+    with pytest.raises(SessionError) as e:
+        engine.get_labels(3)
+    assert e.value.code == 409
+    s = engine.start_session()
+    assert s["active"] and s["name"] and s["labeled"] == []
+    fish = [{"kps": [[1, 2, 800], [10, 2, 810.04], None, [40, 3, 830]]}]
+    engine.put_labels(5, {"fish": fish})
+    engine.put_labels(6, {"status": "empty"})
+    engine.put_labels(7, {"status": "empty", "fish": []})
+    engine.put_labels(7, {})                                         # nothing and not empty: back to "never looked at"
+    assert engine.session_summary()["labeled"] == [[5, 1], [6, 0]]
+    rec = engine.get_labels(5)
+    assert rec["status"] == "labeled" and rec["fish"][0]["kps"][1] == [10.0, 2.0, 810.0] and rec["K"]["fx"] == 700.0
+    assert engine.get_labels(8) is None
+    name = s["name"]
+    engine.end_session()
+    assert not engine.annotations.active
+    again = engine.start_session(name)                               # resume keeps the labels
+    assert again["labeled"] == [[5, 1], [6, 0]]
+    doc = json.loads((engine.annotations.root / name / "labels.json").read_text())
+    assert len(doc["sessions"]) == 2 and doc["sessions"][0]["end"] is not None and doc["meta"]["depth_mode"] == "NEURAL"
+    assert doc["keypoints"] == ["snout tip", "mid-body", "caudal peduncle", "tail fork"]
+
+
+def test_label_validation(engine):
+    engine.start_session()
+    for bad in ({"fish": [{"kps": [[0, 0, 1]] * 3}]},                # three keypoints
+                {"fish": [{"kps": [[0, 0]] * 4}]},                   # not xyz
+                {"fish": [{"kps": [[0, 0, float("nan")]] * 4}]},
+                {"fish": [{"kps": [[0, 0, True]] * 4}]},
+                {"fish": "x"}):
+        with pytest.raises(SessionError) as e:
+            engine.put_labels(1, bad)
+        assert e.value.code == 400
+    with pytest.raises(SessionError) as e:
+        engine.put_labels(1000, {"status": "empty"})
+    assert e.value.code == 404
+    with pytest.raises(SessionError) as e:
+        engine.start_session("../escape")
+    assert e.value.code in (400, 409)                                # a session is already open, or the name is refused
+    assert engine.session_summary()["labeled"] == []
+
+
+def test_session_closes_when_the_depth_basis_changes(engine):
+    engine.start_session()
+    engine.configure(replace(engine.settings, stride=4))             # light change: session stays
+    assert engine.annotations.active
+    engine.configure(replace(engine.settings, depth_mode="ULTRA"))   # new depth: the 3D points would no longer match
+    assert not engine.annotations.active
+    wait_for(engine, "ready")
+
+
+def test_resume_refused_on_other_calibration(engine):
+    name = engine.start_session()["name"]
+    engine.end_session()
+    engine.configure(replace(engine.settings, calibration=Path("other.yml")))
+    wait_for(engine, "ready")
+    with pytest.raises(SessionError) as e:
+        engine.start_session(name)
+    assert e.value.code == 409 and "calibration" in str(e.value)
+
+
+def test_session_over_http(engine, tmp_path):
+    server = XrServer(engine)
+    engine.stop()
+    server.start(0, 0)
+    try:
+        wait_for(engine, "ready")
+        conn = http.client.HTTPConnection("127.0.0.1", server.http_port, timeout=10)
+
+        def call(method, path, body=None):
+            conn.request(method, path, body=None if body is None else json.dumps(body), headers={"Content-Type": "application/json"})
+            r = conn.getresponse()
+            data = r.read()
+            return r.status, (json.loads(data) if r.getheader("Content-Type", "").startswith("application/json") else data.decode())
+
+        assert call("GET", "/api/labels/1")[0] == 409                # no session yet
+        assert call("PUT", "/api/labels/1", {"status": "empty"})[0] == 409
+        code, s = call("POST", "/api/session/start")
+        assert code == 200 and s["active"]
+        assert call("POST", "/api/session/start")[0] == 409          # already open
+        assert call("GET", "/api/labels/1")[0] == 404                # open, nothing there
+        fish = [{"kps": [[0, 0, 800], [1, 0, 800], [2, 0, 800], [3, 0, 800]]}]
+        assert call("PUT", "/api/labels/1", {"fish": fish})[0] == 200
+        code, rec = call("GET", "/api/labels/1")
+        assert code == 200 and rec["status"] == "labeled" and len(rec["fish"]) == 1
+        assert call("PUT", "/api/labels/1", {"fish": [{"kps": []}]})[0] == 400
+        conn.request("PUT", "/api/labels/1", body=b"{not json")
+        r = conn.getresponse(); r.read()
+        assert r.status == 400
+        code, summary = call("GET", "/api/session")
+        assert summary["labeled"] == [[1, 1]] and call("GET", "/api/info")[1]["session"] == s["name"]
+        conn.request("GET", "/api/frame/40?prefetch=1")
+        r = conn.getresponse(); r.read()
+        assert r.status == 200
+        wait_cached(engine, [41, 50])
+        assert call("POST", "/api/session/end")[1]["active"] is False
+    finally:
+        server.stop()
 
 
 @pytest.mark.skipif(_find_openssl() is None, reason="openssl not available")
