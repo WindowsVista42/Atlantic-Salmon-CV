@@ -95,9 +95,32 @@ Choose the recording, calibration, depth mode, frame range and point filter in t
 setting while it runs updates the pages. It lists the URLs: on the Quest open the `https://<PC address>:8443/` one and accept
 the one-time certificate warning (a self-signed certificate for the PC's LAN addresses is made with the `openssl` that ships
 with Git, in `outputs/xr_server/`; WebXR needs HTTPS on any device other than the PC itself); on the PC
-`http://localhost:8000/` also works, with mouse orbit when no headset is connected. In a headset: ENTER VR, trigger = next
-frame, grip = put the cloud back in front of you. Allow Python through the Windows firewall on private networks when asked.
+`http://localhost:8000/` also works, with mouse orbit when no headset is connected. In a headset: ENTER VR, any trigger = next
+random frame. Allow Python through the Windows firewall on private networks when asked.
 The page loads three.js 0.160.0 from the jsDelivr CDN, so the viewing device needs internet access.
+
+#### Annotating fish skeletons in VR
+
+Hold the **left grip for 1 s** to start a session (again to end it). A session is a named folder
+`outputs/annotations/<name>/labels.json` (the name is generated; the server window can resume an old one, as long as the
+recording, calibration and depth mode are unchanged, since the 3D points depend on them). Each fish is four keypoints placed
+in order: snout tip, mid-body, caudal peduncle, tail fork. Points are saved as millimetres in the ZED left-camera frame, with the
+frame's intrinsics K, after every change; frames you looked at and found empty are stored as such (negative examples).
+
+| | |
+|---|---|
+| right trigger | place the next keypoint at the yellow cursor (12 cm in front of the controller) |
+| right grip | undo the last keypoint |
+| right pad / stick click | this keypoint is not visible |
+| left pad / stick | right/left = frame +1/-1 (hold the stick to repeat), up/down = +N/-N |
+| left trigger | random frame |
+| left grip | tap = mark the frame empty; hold 1 s = start/end session |
+| both grips | hold 0.6 s = recentre: the cloud goes back in front of you |
+
+`?hand=left` swaps the hands, `?reach=0.15` moves the cursor. Vive trackpads must be clicked, not just touched. Text in front
+of you confirms each action and shows the live length (cm) of each fish through a spline of its points. N (jump size) and the
+frames prefetched either side (k) are set in the server window; the frame after and the +N one are rendered first. Frames
+you move past are not stored unless a fish is complete. Desktop keys, for checking the flow without a headset: arrows, J, S, E, U.
 
 ### Automatic selection
 
