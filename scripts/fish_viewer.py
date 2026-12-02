@@ -3,9 +3,11 @@ the skeletons drawn on top on the right.
 
 Usage:
     uv run --group train python scripts/fish_viewer.py [--weights outputs/fishnet/fishnet_<session>.pt] [--svo rec.svo2]
-                                                       [--calibration file.yml] [--depth-mode NEURAL] [--frame N]
+                                                       [--calibration file.yml] [--depth-mode NEURAL] [--frame N] [--config setup.json]
 
-Everything can also be loaded from the buttons. The checkpoint carries the model, the input size and the training
+Everything can also be loaded from the buttons. "Save config..." / "Load config..." (or --config) store and restore a whole
+setup as JSON: weights, recording, calibration ("factory" or a file), depth mode, frame and the display controls. Relative
+paths in a config are resolved against the config file's folder; explicit command-line options override the config. The checkpoint carries the model, the input size and the training
 session's recording, calibration file and depth mode; those are the defaults, so for the same setup only --weights is needed.
 Depth and the point cloud come from the SDK with the active calibration (use the one the model was trained with: the model
 reads depth in mm and the camera matrix K comes from the same calibration). The first NEURAL depth run on a machine
@@ -20,6 +22,7 @@ Fork length is the straight snout-to-fork distance; path length follows the four
 """
 
 import argparse
+import json
 import queue
 import sys
 import threading
@@ -35,8 +38,10 @@ from atlantic_salmon_cv.fish_model import KEYPOINTS, decode, fork_length_mm, inf
 from atlantic_salmon_cv.paths import DATA_DIR, OUTPUTS_DIR
 from atlantic_salmon_cv.zed_io import SvoReader
 
+CONFIG_DIR = OUTPUTS_DIR / "viewer_configs"
 PANEL_W, PANEL_H = 720, 405
 CACHE_FRAMES = 16
+FACTORY = "factory"                       # user_calibration value: the SDK's factory calibration, not the checkpoint's file
 KP_RGB = [(59, 107, 255), (34, 197, 94), (255, 159, 28), (239, 68, 68)]     # snout, mid-body, peduncle, fork
 SKEL_RGB = (255, 230, 0)
 BG = (18, 18, 22)
@@ -159,6 +164,9 @@ class App:
     def __init__(self, calibration: Path | None, depth_mode: str | None):
         self.user_calibration, self.user_depth_mode = calibration, depth_mode
         self.model, self.cfg = None, None
+        self.weights_path: Path | None = None
+        self.pending_svo: Path | None = None
+        self.active_calib, self.active_mode = None, None
         self.svo: Path | None = None
         self.num_frames, self.fps = 0, 30.0
         self.idx = 0
@@ -228,7 +236,9 @@ class App:
 
     def request_open(self, path: Path):
         calib = self.user_calibration
-        if calib is None and self.cfg is not None:
+        if calib == FACTORY:
+            calib = None
+        elif calib is None and self.cfg is not None:
             c = Path(self.cfg["train"].get("calibration", ""))
             if c.is_file():
                 calib = c
@@ -254,7 +264,96 @@ class App:
                 self.results.put(("model", model, cfg, path))
             except Exception as e:
                 self.results.put(("status", f"could not load {path}: {type(e).__name__}: {e}"))
+                self.results.put(("open_pending",))
         threading.Thread(target=run, daemon=True).start()
+
+    # ---- config files ----
+    def config_dict(self) -> dict:
+        if self.svo is not None:
+            calib = str(self.active_calib) if self.active_calib else "factory"
+        else:
+            calib = "factory" if self.user_calibration == FACTORY else (str(self.user_calibration) if self.user_calibration else None)
+        return dict(
+            weights=str(self.weights_path) if self.weights_path else None,
+            svo=str(self.svo) if self.svo else None,
+            calibration=calib,
+            depth_mode=self.active_mode if self.svo is not None else self.user_depth_mode,
+            frame=self.idx,
+            threshold=dpg.get_value("thr"), cloud_stride=dpg.get_value("stride"), point_size=dpg.get_value("psize"),
+            farthest_mm=dpg.get_value("zmax"), step=int(dpg.get_value("step")), show_predictions=dpg.get_value("show_pred"),
+        )
+
+    def apply_config(self, d: dict, base: Path):
+        """Restore a setup. Missing files are reported and skipped; relative paths are relative to `base`."""
+        def res(s):
+            p = Path(s)
+            return p if p.is_absolute() else (base / p).resolve()
+        for key, tag, conv in (("threshold", "thr", float), ("cloud_stride", "stride", int), ("point_size", "psize", int),
+                               ("farthest_mm", "zmax", int), ("show_predictions", "show_pred", bool)):
+            if d.get(key) is not None:
+                dpg.set_value(tag, conv(d[key]))
+        if d.get("step") is not None:
+            dpg.set_value("step", str(int(d["step"])))
+        missing = []
+        if "calibration" in d:
+            c = d["calibration"]
+            if c == "factory":
+                self.user_calibration = FACTORY
+            elif c:
+                p = res(c)
+                if p.is_file():
+                    self.user_calibration = p
+                else:
+                    missing.append(f"calibration {p}")
+        if d.get("depth_mode"):
+            self.user_depth_mode = d["depth_mode"]
+        self.idx = int(d.get("frame") or 0)
+        weights = res(d["weights"]) if d.get("weights") else None
+        svo = res(d["svo"]) if d.get("svo") else None
+        if weights and not weights.is_file():
+            missing.append(f"weights {weights}"); weights = None
+        if svo and not svo.is_file():
+            missing.append(f"recording {svo}"); svo = None
+        self.playing = False
+        if missing:
+            self.set_status("config: not found, skipped: " + "; ".join(missing))
+        if svo:
+            self.svo, self.pending_svo = None, svo
+        if weights:
+            self.load_weights(weights)          # opens the pending recording once the model is in
+        elif svo:
+            self.open_pending()
+        elif self.num_frames:
+            self.show(self.idx)
+
+    def open_pending(self):
+        if self.svo is None and self.pending_svo:
+            path, self.pending_svo = self.pending_svo, None
+            self.request_open(path)
+
+    def on_save_config(self, _s, app_data):
+        self.modal = False
+        p = self.chosen(app_data)
+        if p.suffix.lower() != ".json":
+            p = p.with_suffix(".json")
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(json.dumps(self.config_dict(), indent=2), encoding="utf8")
+            self.set_status(f"saved config {p}")
+        except OSError as e:
+            self.set_status(f"could not save {p}: {e}")
+
+    def on_load_config(self, _s, app_data):
+        self.modal = False
+        p = self.chosen(app_data)
+        try:
+            d = json.loads(p.read_text(encoding="utf8"))
+            if not isinstance(d, dict):
+                raise ValueError("expected a JSON object")
+        except (OSError, ValueError) as e:
+            self.set_status(f"could not read config {p}: {e}")
+            return
+        self.apply_config(d, p.parent)
 
     def set_status(self, text: str):
         dpg.set_value("status", text)
@@ -276,12 +375,16 @@ class App:
                                              f"trained on {t.get('session')} ({t.get('depth_mode')}), saved {t.get('saved')}   |   device {self.model.device}")
                 self.set_status("weights loaded")
                 self.cache.clear()
-                if self.svo is None and getattr(self, "pending_svo", None):
-                    self.request_open(self.pending_svo)
+                self.weights_path = msg[3]
+                if self.svo is None and self.pending_svo:
+                    self.open_pending()
                 elif self.num_frames:
                     self.request_frame(self.idx)
+            elif kind == "open_pending":
+                self.open_pending()
             elif kind == "opened":
                 i = msg[1]
+                self.active_calib, self.active_mode = i["calib"], i["mode"]
                 self.num_frames, self.fps, self.idx = i["n"], i["fps"], min(self.idx, i["n"] - 1)
                 dpg.configure_item("slider", max_value=self.num_frames - 1, enabled=True)
                 dpg.set_value("svo_txt", f"recording: {i['path'].name}   |   {i['w']}x{i['h']}, {i['fps']:g} fps, {i['n']} frames   |   depth {i['mode']}"
@@ -443,6 +546,7 @@ class App:
         self.playing = not self.playing
 
     def build(self):
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         weights_dir = OUTPUTS_DIR / "fishnet"
         with dpg.texture_registry():
             dpg.add_dynamic_texture(PANEL_W, PANEL_H, to_texture(np.full((PANEL_H, PANEL_W, 3), BG, np.uint8)), tag="tex_frame")
@@ -451,6 +555,8 @@ class App:
             ("dlg_weights", self.on_weights, weights_dir, (".pt", ".pth")),
             ("dlg_svo", self.on_svo, DATA_DIR, (".svo2", ".svo")),
             ("dlg_calib", self.on_calib, OUTPUTS_DIR / "calibration", (".yml", ".yaml")),
+            ("dlg_cfg_load", self.on_load_config, CONFIG_DIR, (".json",)),
+            ("dlg_cfg_save", self.on_save_config, CONFIG_DIR, (".json",)),
         ):
             with dpg.file_dialog(show=False, modal=True, tag=tag, width=720, height=460, callback=cb, cancel_callback=self.on_cancel,
                                  default_path=str(start if start.exists() else Path.home())):
@@ -461,6 +567,9 @@ class App:
                 dpg.add_button(label="Load weights...", callback=lambda: self.open_dialog("dlg_weights"))
                 dpg.add_button(label="Open SVO...", callback=lambda: self.open_dialog("dlg_svo"))
                 dpg.add_button(label="Load calibration...", callback=lambda: self.open_dialog("dlg_calib"))
+                dpg.add_spacer(width=30)
+                dpg.add_button(label="Load config...", callback=lambda: self.open_dialog("dlg_cfg_load"))
+                dpg.add_button(label="Save config...", callback=lambda: self.open_dialog("dlg_cfg_save"))
             dpg.add_text("weights: none loaded (point cloud only)", tag="weights_txt", color=(150, 200, 255))
             dpg.add_text("recording: none", tag="svo_txt", color=(150, 200, 255))
             dpg.add_text("", tag="status", color=(255, 220, 120), wrap=PANEL_W * 2)
@@ -508,7 +617,8 @@ def main():
     p.add_argument("--svo", type=Path, help="recording to open (or use the button)")
     p.add_argument("--calibration", type=Path, help="OpenCV calibration YAML (default: the one the checkpoint was trained with, if it exists)")
     p.add_argument("--depth-mode", help="sl.DEPTH_MODE name (default: the checkpoint's, else NEURAL)")
-    p.add_argument("--frame", type=int, default=0, help="frame to show first")
+    p.add_argument("--frame", type=int, help="frame to show first")
+    p.add_argument("--config", type=Path, help="JSON setup written by 'Save config...'")
     p.add_argument("--screenshot", type=Path, help=argparse.SUPPRESS)    # test hook: save the window once a frame is shown, then exit
     a = p.parse_args()
 
@@ -519,12 +629,14 @@ def main():
     dpg.setup_dearpygui()
     dpg.set_primary_window("main", True)
     dpg.show_viewport()
-    app.idx = a.frame
-    app.pending_svo = a.svo
-    if a.weights:
-        app.load_weights(a.weights)
-    elif a.svo:
-        app.request_open(a.svo)
+    d, base = {}, Path.cwd()
+    if a.config:
+        d, base = json.loads(a.config.read_text(encoding="utf8")), a.config.resolve().parent
+    for key, val in (("weights", a.weights), ("svo", a.svo), ("calibration", a.calibration), ("depth_mode", a.depth_mode), ("frame", a.frame)):
+        if val is not None:
+            d[key] = str(val.resolve()) if isinstance(val, Path) else val
+    if d:
+        app.apply_config(d, Path.cwd() if not a.config else base)
     shot_at = None
     try:
         while dpg.is_dearpygui_running():
