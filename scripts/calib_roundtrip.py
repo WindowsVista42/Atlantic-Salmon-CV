@@ -65,7 +65,7 @@ def compare(cal: dict, base: dict) -> dict:
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
-    p.add_argument("svo", type=Path, nargs="?", default=DATA_DIR / "Calibrations and Video 10_30_2026" / "water far acrylyc box.svo2")
+    p.add_argument("svo", type=Path, nargs="?", default=DATA_DIR / "Data_Capture_10_30_2026" / "water far acrylyc box.svo2")
     p.add_argument("--frame", type=int, default=3000)
     p.add_argument("--header", choices=("1.0", "1.2"), default="1.0", help="YAML header style (1.0 = '%%YAML:1.0' as in Stereolabs' example)")
     args = p.parse_args()

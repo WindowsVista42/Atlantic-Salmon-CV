@@ -46,11 +46,12 @@ def raw_offset(delta: np.ndarray, f: float, D: np.ndarray, with_k: bool = True) 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     p.add_argument("--frames-dir", type=Path, default=DATA_DIR / "acrylic_calib2")
+    p.add_argument("--pattern", default="water far*_unrect_left.png", help="left-eye files in --frames-dir to fit from")
     p.add_argument("--out", type=Path, default=OUTPUTS_DIR / "undistorted")
     args = p.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
 
-    m = fit_models(args.frames_dir)
+    m = fit_models(args.frames_dir, args.pattern)
     K_fac, D_fac = m["fac"]["left"]
     models = {
         "factory (air)": (K_fac, D_fac),

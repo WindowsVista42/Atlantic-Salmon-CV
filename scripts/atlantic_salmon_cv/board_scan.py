@@ -5,6 +5,7 @@ All detection is on the raw (unrectified) images, which is what calibration need
 """
 
 import json
+import re
 from pathlib import Path
 
 import cv2
@@ -14,6 +15,11 @@ from atlantic_salmon_cv.zed_io import CorruptedFrame, SvoReader
 
 BOARD_INNER = (11, 8)  # inner corners (cols, rows) of the 12x9-square, 15 mm DFOPTIX Q12-200-15 board
 MIN_GAP = 15  # frames; candidates this close to an already decided frame are skipped as near-duplicates
+
+
+def frame_number(path: Path) -> int:
+    """Frame number of `<recording>_<frame>[_unrect]_<left|right>.png`; the recording name may contain underscores."""
+    return int(re.search(r"_(\d+)(?:_unrect)?_(?:left|right)\.png$", Path(path).name).group(1))
 
 
 def detect_corners(gray: np.ndarray, pattern=BOARD_INNER, flags: int = 0) -> np.ndarray | None:

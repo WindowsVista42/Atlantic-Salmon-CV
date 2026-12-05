@@ -59,6 +59,7 @@ class SvoReader:
         if status != sl.ERROR_CODE.SUCCESS:
             raise RuntimeError(f"Failed to open {self.path}: {status}")
         cfg = self._cam.get_camera_information().camera_configuration
+        self.serial = int(self._cam.get_camera_information().serial_number)
         self.fps = float(cfg.fps)
         self.width = cfg.resolution.width
         self.height = cfg.resolution.height
