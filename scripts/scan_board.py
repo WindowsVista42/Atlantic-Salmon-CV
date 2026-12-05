@@ -1,7 +1,7 @@
 """Scan a ZED recording for frames where the calibration board is fully visible, and cache the result.
 
 Usage:
-    uv run python scripts/scan_board.py "data/Calibrations and Video 10_30_2026/water far acrylyc box.svo2"
+    uv run python scripts/scan_board.py "data/Data_Capture_10_30_2026/water far acrylyc box.svo2"
 
 Samples every --step frames (plus the frames of any PNGs already extracted from this recording in
 --extra-from, so the review UI knows where those boards are). Detection is on unrectified images.

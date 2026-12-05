@@ -38,7 +38,7 @@ Tried: E1-E5 on `water acrylic box.svo2` (near) and `water far acrylyc box.svo2`
 - E3 **rectified vs unrectified**: visibly different framing (see `outputs/review/stage0_rect_vs_unrect.png`). The sampled frame has the board cut off at the right edge, so it says nothing about straightness yet.
 
 ### 2026-11-10: resolution survey of all recordings
-- Checked every SVO in `data/Calibrations and Video 10_30_2026/`. All open-air and glass recordings are 1920x1080 @ 15 fps. In the acrylic session the far calibration (`water far acrylyc box`) and both fish videos (`water acrylic fish shallow`, `water acrylic fish view deep`) are **1280x720 @ 30 fps**; only `water acrylic box` (near) is 1080p.
+- Checked every SVO in `data/Data_Capture_10_30_2026/`. All open-air and glass recordings are 1920x1080 @ 15 fps. In the acrylic session the far calibration (`water far acrylyc box`) and both fish videos (`water acrylic fish shallow`, `water acrylic fish view deep`) are **1280x720 @ 30 fps**; only `water acrylic box` (near) is 1080p.
 - Consequence: a calibration only applies to its own image size (the factory conf has separate FHD/HD sections with different `fx` and, by inference, different FOV). Stereolabs docs say the SDK adapts a YAML to other resolutions at runtime; unverified here and suspect given the FOV difference, so we do not rely on it.
 - Decision (user OK): calibrate **only the 720p far file** for now, since it matches the acrylic fish videos. The 1080p near file is out of scope. Never mix resolutions in one fit.
 - The far file has a corrupted frame at 4566 (`CORRUPTED_FRAME`); the picker now skips it.

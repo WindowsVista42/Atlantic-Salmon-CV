@@ -51,6 +51,8 @@ def fit_models(frames_dir: Path, pattern: str = "water far*_unrect_left.png") ->
 
     Returns {"pts": {eye: [corners]}, "fac": {eye: (K, D)}, "fits": {"A": fit, "B": fit}, "stem", "frames"}."""
     lefts = sorted(frames_dir.glob(pattern))
+    if not lefts:
+        raise SystemExit(f"no frames matching {pattern!r} in {frames_dir}")
     pts = {"left": [], "right": []}
     for lp in lefts:
         for eye in pts:
@@ -60,7 +62,7 @@ def fit_models(frames_dir: Path, pattern: str = "water far*_unrect_left.png") ->
     names = list(cal.MODELS)
     fits = {m: cal.fit(pts["left"], pts["right"], SIZE, cal.MODELS[names[i]], 1030.0,
                        fac["left"][0][0, 2], fac["left"][0][1, 2]) for i, m in enumerate(("A", "B"))}
-    return {"pts": pts, "fac": fac, "fits": fits, "stem": lefts[0].name.split("_")[0], "n": len(lefts)}
+    return {"pts": pts, "fac": fac, "fits": fits, "stem": lefts[0].name.rsplit("_", 3)[0], "n": len(lefts)}
 
 
 def label(img: np.ndarray, text: str) -> np.ndarray:
@@ -74,13 +76,14 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     p.add_argument("--frames", type=int, nargs="+", default=[6690, 1310, 5180, 2670])
     p.add_argument("--frames-dir", type=Path, default=DATA_DIR / "acrylic_calib2")
+    p.add_argument("--pattern", default="water far*_unrect_left.png", help="left-eye files in --frames-dir to fit from")
     p.add_argument("--camera", choices=("own", "common"), default="own")
     p.add_argument("--fx", type=float, default=1025.0, help="focal length of the common output camera")
     p.add_argument("--out", type=Path, default=OUTPUTS_DIR / "undistorted")
     args = p.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
 
-    m = fit_models(args.frames_dir)
+    m = fit_models(args.frames_dir, args.pattern)
     fac, fits, stem = m["fac"], m["fits"], m["stem"]
     print(f"fitted A and B from {m['n']} pairs")
     common = np.array([[args.fx, 0, SIZE[0] / 2], [0, args.fx, SIZE[1] / 2], [0, 0, 1]])
