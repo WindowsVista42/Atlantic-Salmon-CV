@@ -17,7 +17,7 @@ API:
   GET  /api/session           annotation session summary: active, name, [[frame, n_fish], ...] of the labeled frames
   POST /api/session/start     open a new session (or resume the one chosen in the GUI / {"name": ...}); POST /api/session/end
   GET  /api/labels/<i>        labels of frame i of the open session (404 if none)
-  PUT  /api/labels/<i>        {"status": "empty"} or {"fish": [{"kps": [[x,y,z]|null, x4]}]} (mm, ZED frame); the labels
+  PUT  /api/labels/<i>        {"status": "empty"} or {"fish": [{"kps": [[x,y,z]|null, x6]}]} (mm, ZED frame); the labels
                               file format is in annotations.py
 
 Frame binary layout (little endian):
@@ -74,7 +74,7 @@ class Settings:
     min_mm: float = 200.0
     max_mm: float = 3000.0
     interval_s: float = 7.0                 # how long a page shows a frame before swapping
-    skip: int = 30                          # annotation: frames the "jump" input moves by (N)
+    skip_s: float = 1.0                     # annotation: seconds the "jump" input moves by
     prefetch: int = 2                       # annotation: frames either side of the current one to render in the background (k)
 
     def reader_key(self) -> tuple:
@@ -204,7 +204,7 @@ class Engine:
         return {"svo": s.svo.name, "calibration": s.calibration.name if s.calibration else "factory", "depth_mode": s.depth_mode,
                 "width": r["width"], "height": r["height"], "fps": r["fps"], "num_frames": r["num_frames"],
                 "frame_lo": lo, "frame_hi": hi, "stride": s.stride, "min_mm": s.min_mm, "max_mm": s.max_mm,
-                "interval_s": s.interval_s, "skip": max(1, s.skip), "prefetch": s.prefetch, "K": r["K"],
+                "interval_s": s.interval_s, "skip": max(1, round(s.skip_s * r["fps"])), "prefetch": s.prefetch, "K": r["K"],
                 "baseline_mm": r["baseline_mm"]}
 
     def info(self) -> dict:
@@ -260,7 +260,7 @@ class Engine:
         """Frames to render in the background while the page shows `idx`: the next frame and the +N jump first (the moves
         you make most), then -1 and -N, then idx +/- 2..k. Pages' own requests always go first; these only fill idle time."""
         s, info = self._settings, self._info
-        n, k = max(1, s.skip), max(0, s.prefetch)
+        n, k = info["skip"], max(0, s.prefetch)
         order = [idx + 1, idx + n, idx - 1, idx - n]
         for d in range(2, k + 1):
             order += [idx + d, idx - d]

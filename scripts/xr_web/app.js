@@ -4,12 +4,13 @@
 // Headset: "ENTER VR"; the cloud appears in front of you at real size; any trigger = next random frame.
 //
 // Annotating: hold the LEFT grip for 1 s to start a session (again to end it). Everything is on the controllers; confirmations
-// appear as text in front of you. Each fish is 4 keypoints, placed in order: snout tip, mid-body, caudal peduncle, tail fork.
+// appear as text in front of you. Each fish is a row of keypoints placed head to tail, inside the
+// fish; the list comes from the server (annotations.py, docs/fish-keypoints.md). Labels on the controllers say what the buttons do.
 //   dominant hand (right; ?hand=left to swap): the yellow dot, ~12 cm in front of the controller, is the 3D cursor.
 //     trigger = place the next keypoint at the cursor      grip = undo the last keypoint
 //     pad / stick click = this keypoint is not visible
-//   other hand: pad or stick right/left = frame +1/-1 (hold the stick to repeat), up/down = frame +N/-N (N = jump size in the
-//     server window); trigger = random frame; grip tap = mark the frame "empty" (no usable fish); grip hold = start/end session.
+//   other hand: pad or stick right/left = frame +1/-1; up/down = jump forward/back by the time set in the server window.
+//     Hold any direction to repeat it, in bigger steps the longer you hold; trigger = random frame; grip tap = mark the frame "empty" (no usable fish); grip hold = start/end session.
 //   both grips held 0.6 s = recentre (the cloud goes back in front of you).
 //   Vive: the trackpad must be clicked, not just touched. Labels save to the PC after every change.
 // Desktop keys (no 3D cursor there): arrows = +-1 / +-N, J random, S session, E empty, U undo.
@@ -24,8 +25,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let sizeFactor = parseFloat(params.get('size') || '1');
 const HAND = params.get('hand') === 'left' ? 'left' : 'right';
 const REACH = parseFloat(params.get('reach')) || 0.12;
-const KP = ['snout tip', 'mid-body', 'caudal peduncle', 'tail fork'];
-const KP_COLORS = [0xff4040, 0xffa030, 0x40e060, 0x40a0ff];
+let KP = [];                                        // keypoint names, head to tail; sent by the server with the session
+const KP_COLORS = [0xff4040, 0xffa030, 0xffee40, 0x40e060, 0x40a0ff, 0xc060ff];
 class HttpError extends Error { constructor(status, text) { super(text); this.status = status; } }
 
 // ---- scene ------------------------------------------------------------------------------------------------------------
@@ -109,12 +110,13 @@ function drawPanel(text) {
   panel.visible = true;
 }
 
-// Annotation HUD: three lines of text that follow your head (below the line of sight, 0.75 m away; yaw only, so it stays level).
-// Line 1 where you are, line 2 what is placed / what comes next, line 3 the last action's confirmation (or the controls).
+// HUD: text that follows your head (yaw only), well below the line of sight so it stays off the data, tilted up to face you.
+// Annotating: where you are / what comes next / the last confirmation. No session: the controls list.
 const hudCanvas = document.createElement('canvas');
-hudCanvas.width = 1024; hudCanvas.height = 240;
+hudCanvas.width = 1024; hudCanvas.height = 640;
+const HUD_DIST = 0.75, HUD_DROP = 0.42;                 // metres ahead of and below the head, to the HUD's top edge
 const hudTex = new THREE.CanvasTexture(hudCanvas);
-const hudMesh = new THREE.Mesh(new THREE.PlaneGeometry(0.64, 0.15),
+const hudMesh = new THREE.Mesh(new THREE.PlaneGeometry(0.64, 0.40).translate(0, -0.20, 0),     // origin = top edge
   new THREE.MeshBasicMaterial({ map: hudTex, transparent: true, depthTest: false }));
 hudMesh.renderOrder = 20;
 hudMesh.visible = false;
@@ -125,15 +127,16 @@ function drawHud(lines) {
   if (key === hudKey) return;
   hudKey = key;
   const g = hudCanvas.getContext('2d');
-  g.clearRect(0, 0, 1024, 240);
-  g.fillStyle = 'rgba(10,10,20,0.78)'; g.fillRect(0, 0, 1024, 240);
+  const row = lines.length > 3 ? 62 : 80;
+  g.clearRect(0, 0, 1024, 640);
+  g.fillStyle = 'rgba(10,10,20,0.78)'; g.fillRect(0, 0, 1024, lines.length * row);
   g.textBaseline = 'middle';
   lines.forEach((l, i) => {
     let size = 40;
     g.font = `${size}px system-ui, sans-serif`;
     while (g.measureText(l.t).width > 984 && size > 16) { size -= 2; g.font = `${size}px system-ui, sans-serif`; }   // shrink to fit
     g.fillStyle = l.c;
-    g.fillText(l.t, 20, 40 + i * 80);
+    g.fillText(l.t, 20, row / 2 + i * row);
   });
   hudTex.needsUpdate = true;
 }
@@ -185,7 +188,7 @@ let emptyFlag = false;
 let lastDir = 1;
 let lastHud = '';
 
-function setSession(j) { session = { active: !!j.active, name: j.name, labeled: new Map(j.labeled || []) }; }
+function setSession(j) { KP = j.keypoints || KP; session = { active: !!j.active, name: j.name, labeled: new Map(j.labeled || []) }; }
 async function refreshSession() { try { setSession(await api('GET', '/api/session')); } catch (e) { toast(`session: ${e.message}`, 4000); } }
 
 // ---- toasts and the HUD text ---------------------------------------------------------------------------------------------
@@ -194,8 +197,18 @@ function toast(text, ms = 2200, color = '#ffe080') {
   toastText = text; toastUntil = performance.now() + ms; toastColor = color;
   renderHud();
 }
-function hintLine() {
-  return 'dominant: trigger place, grip undo, pad click = not visible   |   other: pad +-1/+-N, trigger random, grip tap empty, hold = session';
+function hintLine() { return 'button functions are written on each controller'; }
+function controlsList() {                           // shown while no session is open
+  const dom = HAND, off = HAND === 'right' ? 'left' : 'right';
+  return [
+    `${dom} hand: trigger = place point, grip = undo`,
+    `${dom} hand: pad / stick click = point not visible`,
+    `${off} hand: pad / stick left, right = 1 frame (hold to scrub)`,
+    `${off} hand: pad / stick up, down = jump (hold to repeat)`,
+    `${off} hand: trigger = random frame`,
+    `${off} hand: grip tap = no fish here, hold = end session`,
+    'both grips held = recentre',
+  ].map((t) => ({ t, c: '#cccccc' }));
 }
 function nearestOther() {
   if (!shown) return null;
@@ -222,6 +235,7 @@ function hudLines() {
     const live = ctls.filter((c) => c.userData.src).map(describe);
     lines.push(performance.now() < toastUntil ? { t: toastText, c: toastColor }
       : { t: `controllers seen: ${live.length ? live.join(', ') : 'none'}   last: ${lastEvt}`, c: '#8a8a8a' });
+    lines.push(...controlsList());
     return lines;
   } else {
     const idx = shown ? shown.idx : '?';
@@ -234,7 +248,7 @@ function hudLines() {
     else if (emptyFlag) l2 = 'this frame is marked EMPTY (no usable fish)';
     else {
       const last = fishList[fishList.length - 1];
-      if (last && last.kps.length < 4) l2 = `fish ${fishList.length}: next ${KP[last.kps.length]} (${last.kps.length + 1}/4)`;
+      if (last && last.kps.length < KP.length) l2 = `fish ${fishList.length}: next ${KP[last.kps.length]} (${last.kps.length + 1}/${KP.length})`;
       else l2 = `${fishList.length} fish here; next: ${KP[0]} of fish ${fishList.length + 1}`;
     }
     lines.push({ t: l2, c: '#90e0a0' });
@@ -365,10 +379,10 @@ function rebuildMarkers() {
 function clearFish() { fishList = []; emptyFlag = false; rebuildMarkers(); }
 
 let saveChain = Promise.resolve();
-function saveLabels() {                             // after every change; only complete fish (4 keypoints) are stored
+function saveLabels() {                             // after every change; only complete fish (every keypoint placed or skipped) are stored
   if (!shown || labelsFor !== shown.idx) return;
   const idx = shown.idx;
-  const done = fishList.filter((f) => f.kps.length === 4);
+  const done = fishList.filter((f) => f.kps.length === KP.length);
   const body = {
     status: done.length ? 'labeled' : (emptyFlag ? 'empty' : 'none'),
     fish: done.map((f) => ({ kps: f.kps.map((p) => (p ? [r1(p.x * 1000), r1(-p.y * 1000), r1(-p.z * 1000)] : null)) })),
@@ -394,16 +408,16 @@ function addKeypoint(p) {                           // p: Vector3 in root space,
   const block = editBlock();
   if (block) { toast(block, 2500, '#ffb070'); return false; }
   let fish = fishList[fishList.length - 1];
-  if (!fish || fish.kps.length === 4) { fish = { kps: [] }; fishList.push(fish); }
+  if (!fish || fish.kps.length === KP.length) { fish = { kps: [] }; fishList.push(fish); }
   const k = fish.kps.length;
   fish.kps.push(p);
   emptyFlag = false;
   rebuildMarkers();
   saveLabels();
-  if (fish.kps.length === 4) {
+  if (fish.kps.length === KP.length) {
     const cm = fishLengthCm(fish);
     toast(`Fish ${fishList.length} saved: ${cm !== null ? cm.toFixed(1) + ' cm' : 'too few visible points'}`, 3000, '#90e0a0');
-  } else toast(p ? `${KP[k]} placed (${k + 1}/4)` : `${KP[k]} marked not visible (${k + 1}/4)`, 1500);
+  } else toast(p ? `${KP[k]} placed (${k + 1}/${KP.length})` : `${KP[k]} marked not visible (${k + 1}/${KP.length})`, 1500);
   return true;
 }
 function undoKeypoint() {
@@ -428,7 +442,7 @@ function toggleEmpty() {
 }
 function dropPartialFish() {
   const last = fishList[fishList.length - 1];
-  if (last && last.kps.length < 4) { fishList.pop(); rebuildMarkers(); toast('unfinished fish discarded', 2500, '#ffb070'); }
+  if (last && last.kps.length < KP.length) { fishList.pop(); rebuildMarkers(); toast('unfinished fish discarded', 2500, '#ffb070'); }
 }
 
 // ---- annotation: frames -------------------------------------------------------------------------------------------------
@@ -466,6 +480,7 @@ async function pump() {                             // loads wantIdx; moves made
       } catch (e) {
         if (!(e instanceof HttpError)) { toast(`cannot reach the server (${e.message})`, 3000, '#ff7070'); await sleep(1000); continue; }
         if (e.status === 409 || e.status === 503) { info = null; toast(`server: ${e.message}`, 3000, '#ffb070'); await sleep(500); continue; }
+        if (wantIdx !== idx) continue;
         toast(`frame ${idx}: ${e.message}`, 4000, '#ff7070');                   // corrupted frame etc.: carry on in the same direction
         const alt = info ? clampIdx(idx + lastDir) : idx;
         wantIdx = alt !== idx ? alt : (shown ? shown.idx : null);
@@ -574,18 +589,36 @@ const classify = (x, y) => {                        // [direction, big?] from a 
   if (Math.abs(x) >= Math.abs(y)) return [x > 0 ? 1 : -1, false];
   return [y < 0 ? 1 : -1, true];
 };
+// Hold a direction to scrub: after SCRUB_DELAY, step at most every SCRUB_EVERY ms, and only once the previous frame is on screen
+// with its labels, so a slow server lowers the rate instead of falling behind. The step grows the longer it is held.
+// A step is 1 frame (left/right) or one jump (up/down).
+const SCRUB_DELAY = 400, SCRUB_EVERY = 100;
+const scrubStride = (heldMs) => (heldMs < 2000 ? 1 : heldMs < 4000 ? 3 : 10);       // 1-frame or 1-jump units per step
+const settled = () => !pumping && !!shown && wantIdx === shown.idx && labelsFor === shown.idx;
+function scrub(st, dir, big, now) {
+  if (now - st.since < SCRUB_DELAY || now - st.lastStep < SCRUB_EVERY || !settled()) return;
+  const target = clampIdx(shown.idx + dir * scrubStride(now - st.since) * (big ? info.skip : 1));
+  if (target === shown.idx) return;                 // at the end of the range
+  st.lastStep = now; st.scrubbed = true;
+  goTo(target);
+}
+function endScrub(st) {                             // stay on the frame being looked at, not one still on its way
+  if (st.scrubbed && shown && session.active) wantIdx = shown.idx;
+  st.scrubbed = false;
+}
 function pollNav(c, now) {                          // other hand: thumbstick (Quest) or clicked trackpad (Vive)
   const gp = c.userData.src?.gamepad;
   if (!gp) return;
-  const st = (c.userData.nav ??= { held: null, repeatAt: 0, click: false });
+  const st = (c.userData.nav ??= { held: null, since: 0, lastStep: 0, scrubbed: false });
   const a = gp.axes;
-  const d = Math.hypot(a[2] || 0, a[3] || 0) > 0.7 ? classify(a[2], a[3]) : null;
-  const key = d ? d.join() : null;
-  if (key !== st.held) { st.held = key; st.repeatAt = now + 450; if (d) step(d[0], d[1]); }
-  else if (d && !d[1] && now >= st.repeatAt) { st.repeatAt = now + 140; step(d[0], false); }      // hold = repeat +-1
   const click = !!gp.buttons[2]?.pressed;           // touchpad button; touching alone does nothing, so a resting thumb is safe
-  if (click && !st.click) { const t = classify(a[0] || 0, a[1] || 0); if (t) step(t[0], t[1]); }
-  st.click = click;
+  const d = Math.hypot(a[2] || 0, a[3] || 0) > 0.7 ? classify(a[2], a[3]) : click ? classify(a[0] || 0, a[1] || 0) : null;
+  const key = d ? d.join() : null;
+  if (key !== st.held) {                            // pressed, released or changed direction: one step per press
+    endScrub(st);
+    st.held = key; st.since = st.lastStep = now;
+    if (d) step(d[0], d[1]);
+  } else if (d) scrub(st, d[0], d[1], now);         // still held
 }
 function pollDominant(c) {                          // click of the pad / stick = this keypoint is not visible
   const gp = c.userData.src?.gamepad;
@@ -594,8 +627,40 @@ function pollDominant(c) {                          // click of the pad / stick 
   if (down && !c.userData.padDown && session.active) { if (addKeypoint(null)) buzz(c, 0.3, 30); }
   c.userData.padDown = down;
 }
+// What each button does, written on the controller itself (below and behind it, away from the cursor and the data).
+function controllerLabel(c) {
+  const cv = document.createElement('canvas'); cv.width = 512; cv.height = 256;
+  const tex = new THREE.CanvasTexture(cv);
+  const mesh = new THREE.Mesh(new THREE.PlaneGeometry(0.13, 0.065),
+    new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthTest: false }));
+  mesh.position.set(0, -0.045, 0.05);
+  mesh.rotation.x = -Math.PI / 4;
+  mesh.renderOrder = 15;
+  c.add(mesh);
+  return { cv, tex, mesh, key: '' };
+}
+function labelLines(isDom) {
+  if (!session.active) return ['hold grip 1 s:', 'start session', 'trigger: next frame'];
+  return isDom
+    ? ['TRIGGER  place point', 'GRIP  undo', 'PAD CLICK  not visible']
+    : ['PAD < >  frame (hold: scrub)', 'PAD up/down  jump (hold: scrub)', 'TRIGGER  random frame', 'GRIP tap: no fish', 'GRIP hold: end session'];
+}
+function updateLabel(c, isDom) {
+  const l = (c.userData.label ??= controllerLabel(c));
+  const lines = labelLines(isDom);
+  const key = lines.join('|');
+  if (key === l.key) return;
+  l.key = key;
+  const g = l.cv.getContext('2d');
+  g.clearRect(0, 0, 512, 256);
+  g.fillStyle = 'rgba(10,10,20,0.78)'; g.fillRect(0, 0, 512, 256);
+  g.fillStyle = '#ffffff'; g.font = '34px system-ui, sans-serif'; g.textBaseline = 'middle';
+  lines.forEach((t, i) => g.fillText(t, 14, 28 + i * 50, 484));
+  l.tex.needsUpdate = true;
+}
 function pollInput(now) {
   const { dom, other } = roles();
+  for (const c of [dom, other]) if (c) updateLabel(c, c === dom);
   for (const c of ctls) {
     c.userData.body.material.color.setHex(c === dom ? 0x9aa0a8 : 0x5a78a0);
     c.userData.cursor.visible = c === dom;
@@ -626,7 +691,7 @@ addEventListener('resize', () => {
 // For scripted checks without a headset: window.annot.place(x_mm, y_mm, z_mm) in the ZED frame, .undo(), .skipPoint(), .state()
 window.annot = {
   place: (x, y, z) => addKeypoint(new THREE.Vector3(x / 1000, -y / 1000, -z / 1000)),
-  skipPoint: () => addKeypoint(null), undo: undoKeypoint, empty: toggleEmpty, session: toggleSession, step, goTo,
+  skipPoint: () => addKeypoint(null), nav: pollNav, undo: undoKeypoint, empty: toggleEmpty, session: toggleSession, step, goTo,
   state: () => ({ session: { ...session, labeled: [...session.labeled] }, shown, wantIdx, labelsFor, emptyFlag,
                   fish: fishList.map((f) => f.kps.map((p) => (p ? [p.x * 1000, -p.y * 1000, -p.z * 1000] : null))),
                   hud: hudLines().map((l) => l.t) }),
@@ -654,11 +719,11 @@ renderer.setAnimationLoop((_t, xrFrame) => {
   if (!renderer.xr.isPresenting) { controls.update(); hudMesh.visible = false; }
   else {
     pollInput(performance.now());
-    const xc = renderer.xr.getCamera();             // HUD: in front of the head and a bit below, level
+    const xc = renderer.xr.getCamera();             // HUD: ahead of the head and well below, tilted up to face it
     xc.matrixWorld.decompose(tmpP, tmpQ, tmpS);
     tmpE.setFromQuaternion(tmpQ, 'YXZ');
-    hudMesh.position.set(tmpP.x - Math.sin(tmpE.y) * 0.75, tmpP.y - 0.30, tmpP.z - Math.cos(tmpE.y) * 0.75);
-    hudMesh.rotation.set(0, tmpE.y, 0);
+    hudMesh.position.set(tmpP.x - Math.sin(tmpE.y) * HUD_DIST, tmpP.y - HUD_DROP, tmpP.z - Math.cos(tmpE.y) * HUD_DIST);
+    hudMesh.rotation.set(-Math.atan2(HUD_DROP, HUD_DIST), tmpE.y, 0, 'YXZ');
     hudMesh.visible = true;
   }
   const t0 = performance.now();

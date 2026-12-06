@@ -203,3 +203,10 @@ Goal: one CenterNet-style net, RGB-D left image -> 4 x (x,y,z) mm fish skeleton,
 - **Flaky checks fixed:** two initial-value asserts depended on unseeded random head init (initial heat loss ranged 5.7-22); now seeded and loosened.
 - **Quick full run (40 epochs, 64 train / 16 held-out frames split by frame index, 6 held-out fish):** loss still falling (total 3.8 -> 1.15), train recall 5/48, held-out recall 0/6 with 10 false positives (7 on empty frames). Undertrained; no evidence either way about generalization. A real run needs ~200 epochs (about 14 min at ~4 s/epoch); settings `EPOCHS_OVERFIT`, `EPOCHS_TRAIN` at the top of the step 8 cell.
 - Not done: step 10 (raw-depth baseline), depth-off ablation, RGB-dropout, refinement stage.
+
+### 2026-12-05: primary calibration is model A (12/04 data)
+Primary file: `outputs/calibration/12_04_2026/HD720_SN15044540_12-03-20_A.yml` (21 pairs; user's choice).
+- B vs A: reprojection RMS 0.478 vs 0.488 px, held-out 0.486 vs 0.488 px; corner spacing / 15 mm under NEURAL depth 0.998 vs 0.999 (19 frames). The two are not measurably different in accuracy.
+- A chosen because it keeps the factory principal point; B moves it (cy 379.8 vs 354.5) on only 21 pairs.
+- Depth was checked on the calibration frames only; absolute distance is not verified.
+- The user confirmed it applies to the fish recordings.

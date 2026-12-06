@@ -103,8 +103,10 @@ The page loads three.js 0.160.0 from the jsDelivr CDN, so the viewing device nee
 
 Hold the **left grip for 1 s** to start a session (again to end it). A session is a named folder
 `outputs/annotations/<name>/labels.json` (the name is generated; the server window can resume an old one, as long as the
-recording, calibration and depth mode are unchanged, since the 3D points depend on them). Each fish is four keypoints placed
-in order: snout tip, mid-body, caudal peduncle, tail fork. Points are saved as millimetres in the ZED left-camera frame, with the
+recording, calibration and depth mode are unchanged, since the 3D points depend on them). Each fish is six keypoints placed
+head to tail, inside the fish: snout tip, head / gill cover, front body, rear body, caudal peduncle, tail fork
+([docs/fish-keypoints.md](docs/fish-keypoints.md)). The server uses the primary underwater calibration in `configs/`
+unless you pick another (`--factory` for the factory one); it is for 720p recordings from camera SN15044540. Points are saved as millimetres in the ZED left-camera frame, with the
 frame's intrinsics K, after every change; frames you looked at and found empty are stored as such (negative examples).
 
 | | |
@@ -112,14 +114,14 @@ frame's intrinsics K, after every change; frames you looked at and found empty a
 | right trigger | place the next keypoint at the yellow cursor (12 cm in front of the controller) |
 | right grip | undo the last keypoint |
 | right pad / stick click | this keypoint is not visible |
-| left pad / stick | right/left = frame +1/-1 (hold the stick to repeat), up/down = +N/-N |
+| left pad / stick | right/left = frame +1/-1; up/down = jump ahead/back (1 s by default); hold any direction to scrub |
 | left trigger | random frame |
 | left grip | tap = mark the frame empty; hold 1 s = start/end session |
 | both grips | hold 0.6 s = recentre: the cloud goes back in front of you |
 
 `?hand=left` swaps the hands, `?reach=0.15` moves the cursor. Vive trackpads must be clicked, not just touched. Text in front
-of you confirms each action and shows the live length (cm) of each fish through a spline of its points. N (jump size) and the
-frames prefetched either side (k) are set in the server window; the frame after and the +N one are rendered first. Frames
+of you confirms each action and shows the live length (cm) of each fish through a spline of its points. The jump time and the
+frames prefetched either side (k) are set in the server window; the frame after and the jump target are rendered first. Frames
 you move past are not stored unless a fish is complete. Desktop keys, for checking the flow without a headset: arrows, J, S, E, U.
 
 ### Automatic selection

@@ -3,17 +3,18 @@
     outputs/annotations/<session name>/labels.json
     {
       "meta":      {svo, calibration, depth_mode, width, height, fps, num_frames, K, baseline_mm, units},
-      "keypoints": ["snout tip", "mid-body", "caudal peduncle", "tail fork"],
+      "keypoints": ["snout tip", "head / gill cover", "front body", "rear body", "caudal peduncle", "tail fork"],
       "sessions":  [{"start": unix time, "end": unix time | null}, ...],        # each time the session was opened / closed
-      "frames":    {"1234": {"status": "labeled" | "empty", "fish": [{"kps": [[x, y, z] | null, ...4]}], "K": {...}, "t": ...}}
+      "frames":    {"1234": {"status": "labeled" | "empty", "fish": [{"kps": [[x, y, z] | null, ...6]}], "K": {...}, "t": ...}}
     }
 
 Points are millimetres in the ZED left-camera frame of that recording (x right, y down, z forward), the same frame as the
 point clouds the server sends; null means the keypoint was not visible. K is the rectified left intrinsics, so 2D training
 targets are u = fx*x/z + cx, v = fy*y/z + cy. A frame that was never looked at has no record; "empty" means it was looked at
-and has no usable fish (a real negative example).
+and has no usable fish (a real negative example). Each keypoint is inside the fish, at the centre of the cross-section
+there (see docs/fish-keypoints.md).
 
-A session belongs to one recording + calibration + depth mode: the 3D points depend on all three. The file is rewritten
+A session belongs to one recording + calibration + depth mode (the 3D points depend on all three) and one keypoint list. The file is rewritten
 atomically after every change, so a crash loses nothing.
 """
 
@@ -31,7 +32,7 @@ from atlantic_salmon_cv.paths import OUTPUTS_DIR
 
 log = logging.getLogger("xr")
 
-KEYPOINTS = ["snout tip", "mid-body", "caudal peduncle", "tail fork"]
+KEYPOINTS = ["snout tip", "head / gill cover", "front body", "rear body", "caudal peduncle", "tail fork"]    # head to tail
 ADJECTIVES = ["silver", "brisk", "quiet", "amber", "cold", "swift", "pale", "bright", "deep", "slate", "lucky", "keen",
               "mossy", "stormy", "salty", "northern", "restless", "gentle", "wild", "polished"]
 FISH = ["salmon", "trout", "char", "grayling", "pike", "perch", "smelt", "herring", "minnow", "carp", "bass", "sturgeon",
@@ -55,7 +56,7 @@ def _number(v) -> float:
 
 
 def clean_fish(fish_in) -> list[dict]:
-    """Validate the fish of one PUT body: a list of {"kps": [4 x ([x, y, z] | null)]}."""
+    """Validate the fish of one PUT body: a list of {"kps": [len(KEYPOINTS) x ([x, y, z] | null)]}."""
     if not isinstance(fish_in, list):
         raise SessionError(400, "fish must be a list")
     out = []
@@ -129,6 +130,9 @@ class AnnotationStore:
                         if old.get(k) != meta.get(k):
                             raise SessionError(409, f"session {name} was made with {k}={old.get(k)!r}, now it is {meta.get(k)!r}; "
                                                     "its 3D points would not match. Start a new session or restore the setting")
+                    if doc.get("keypoints") != KEYPOINTS:
+                        raise SessionError(409, f"session {name} was made with {len(doc.get('keypoints') or [])} keypoints, the tool now "
+                                                f"uses {len(KEYPOINTS)}. Start a new session")
                     self._doc, self.name = doc, name
                     log.info("annotation: resumed session %s (%d frames labeled)", name, len(doc["frames"]))
                 else:
