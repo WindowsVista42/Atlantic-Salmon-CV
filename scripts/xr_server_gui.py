@@ -1,7 +1,7 @@
 """Window to choose a recording and start the WebXR point cloud server (see atlantic_salmon_cv/xr_server.py).
 
 Usage:
-    uv run python scripts/xr_server_gui.py [recording.svo2] [--calibration file.yml] [--depth-mode NEURAL]
+    uv run python scripts/xr_server_gui.py [recording.svo2] [--calibration file.yml | --factory] [--depth-mode NEURAL]
 
 Pick the recording, calibration (an OpenCV YAML, or the factory one), depth mode, frame range and point filter, then press
 Start. Open one of the listed URLs in a browser: on the Quest use the https://<this PC's address>:8443/ one (accept the
@@ -22,7 +22,7 @@ from pathlib import Path
 
 import dearpygui.dearpygui as dpg
 
-from atlantic_salmon_cv.paths import DATA_DIR, OUTPUTS_DIR
+from atlantic_salmon_cv.paths import DATA_DIR, OUTPUTS_DIR, PRIMARY_CALIBRATION
 from atlantic_salmon_cv.xr_server import Engine, Settings, XrServer
 
 NEW_SESSION = "(new session)"
@@ -44,7 +44,7 @@ class App:
         return Settings(svo=self.svo, calibration=self.calibration, depth_mode=dpg.get_value("depth_mode"),
                         frame_lo=dpg.get_value("lo"), frame_hi=dpg.get_value("hi"), stride=dpg.get_value("stride"),
                         min_mm=dpg.get_value("min_mm"), max_mm=dpg.get_value("max_mm"), interval_s=dpg.get_value("interval"),
-                        skip=dpg.get_value("skip"), prefetch=dpg.get_value("prefetch"))
+                        skip_s=dpg.get_value("skip_s"), prefetch=dpg.get_value("prefetch"))
 
     def apply(self, *_) -> None:
         """Push the widgets' values to the engine (reopens the reader if the recording, calibration or depth mode changed)."""
@@ -70,6 +70,10 @@ class App:
 
     def _on_cancel(self, *_) -> None:
         self._modal_open = False
+
+    def _use_primary(self) -> None:
+        self.calibration = PRIMARY_CALIBRATION
+        self.apply()
 
     def _use_factory(self) -> None:
         self.calibration = None
@@ -145,6 +149,7 @@ class App:
                 dpg.add_text("", tag="svo_text")
             with dpg.group(horizontal=True):
                 dpg.add_button(label="Load calibration...", callback=lambda: dpg.show_item("calib_dialog"))
+                dpg.add_button(label="Use primary", callback=self._use_primary)
                 dpg.add_button(label="Use factory", callback=self._use_factory)
                 dpg.add_text("", tag="calib_text", color=(255, 220, 120))
             dpg.add_combo(DEPTH_MODES, label="depth mode", tag="depth_mode", default_value=self.depth_mode, width=160, callback=self.apply)
@@ -161,7 +166,7 @@ class App:
             dpg.add_slider_float(label="seconds per frame", tag="interval", default_value=7.0, min_value=2.0, max_value=60.0, width=200, callback=self.apply)
             dpg.add_separator()
             dpg.add_text("Annotation (the session is started and ended from the headset, with the left grip):", color=(150, 150, 150))
-            dpg.add_slider_int(label="jump size N (frames)", tag="skip", default_value=30, min_value=1, max_value=600, width=200, callback=self.apply)
+            dpg.add_slider_float(label="up/down jump (seconds)", tag="skip_s", default_value=1.0, min_value=0.5, max_value=20.0, format="%.1f", width=200, callback=self.apply)
             dpg.add_slider_int(label="prefetch +-k frames", tag="prefetch", default_value=2, min_value=0, max_value=8, width=200, callback=self.apply)
             dpg.add_combo([NEW_SESSION], label="next session", tag="resume", default_value=NEW_SESSION, width=260, callback=self._on_resume)
             dpg.add_text("", tag="annotation", color=(255, 220, 120), wrap=700)
@@ -181,7 +186,8 @@ class App:
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     p.add_argument("svo", type=Path, nargs="?", help="recording to serve (or use the Open button)")
-    p.add_argument("--calibration", type=Path, default=None, help="OpenCV calibration YAML (default: the factory calibration)")
+    p.add_argument("--calibration", type=Path, default=None, help="OpenCV calibration YAML (default: the primary underwater one in configs/)")
+    p.add_argument("--factory", action="store_true", help="use the factory calibration instead")
     p.add_argument("--depth-mode", default="NEURAL", choices=DEPTH_MODES)
     args = p.parse_args()
 
@@ -191,7 +197,8 @@ def main() -> None:
     logging.getLogger("xr").setLevel(logging.INFO)
 
     dpg.create_context()
-    app = App(args.svo, args.calibration, args.depth_mode)
+    calibration = None if args.factory else args.calibration or PRIMARY_CALIBRATION
+    app = App(args.svo, calibration, args.depth_mode)
     app.build()
     dpg.create_viewport(title="WebXR point cloud server", width=760, height=760)
     dpg.setup_dearpygui()

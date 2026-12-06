@@ -61,7 +61,7 @@ def wait_for(engine: Engine, state: str, timeout: float = 5.0) -> None:
 def engine(tmp_path):
     FakeReader.opened = []
     e = Engine(reader_factory=FakeReader, annotation_root=tmp_path / "annotations")
-    e.configure(Settings(svo=Path("fake.svo2"), stride=2, skip=10, prefetch=2))
+    e.configure(Settings(svo=Path("fake.svo2"), stride=2, skip_s=1 / 3, prefetch=2))
     e.start()
     wait_for(e, "ready")
     yield e
@@ -172,7 +172,7 @@ def test_session_lifecycle_and_labels(engine):
     assert e.value.code == 409
     s = engine.start_session()
     assert s["active"] and s["name"] and s["labeled"] == []
-    fish = [{"kps": [[1, 2, 800], [10, 2, 810.04], None, [40, 3, 830]]}]
+    fish = [{"kps": [[1, 2, 800], [10, 2, 810.04], None, [40, 3, 830], None, [60, 3, 840]]}]
     engine.put_labels(5, {"fish": fish})
     engine.put_labels(6, {"status": "empty"})
     engine.put_labels(7, {"status": "empty", "fish": []})
@@ -188,15 +188,27 @@ def test_session_lifecycle_and_labels(engine):
     assert again["labeled"] == [[5, 1], [6, 0]]
     doc = json.loads((engine.annotations.root / name / "labels.json").read_text())
     assert len(doc["sessions"]) == 2 and doc["sessions"][0]["end"] is not None and doc["meta"]["depth_mode"] == "NEURAL"
-    assert doc["keypoints"] == ["snout tip", "mid-body", "caudal peduncle", "tail fork"]
+    assert doc["keypoints"] == ["snout tip", "head / gill cover", "front body", "rear body", "caudal peduncle", "tail fork"]
+
+
+def test_session_with_other_keypoints_is_not_resumed(engine):
+    name = engine.start_session()["name"]
+    engine.end_session()
+    path = engine.annotations.root / name / "labels.json"
+    doc = json.loads(path.read_text())
+    doc["keypoints"] = ["snout tip", "mid-body", "caudal peduncle", "tail fork"]
+    path.write_text(json.dumps(doc))
+    with pytest.raises(SessionError) as e:
+        engine.start_session(name)
+    assert e.value.code == 409 and not engine.annotations.active
 
 
 def test_label_validation(engine):
     engine.start_session()
-    for bad in ({"fish": [{"kps": [[0, 0, 1]] * 3}]},                # three keypoints
-                {"fish": [{"kps": [[0, 0]] * 4}]},                   # not xyz
-                {"fish": [{"kps": [[0, 0, float("nan")]] * 4}]},
-                {"fish": [{"kps": [[0, 0, True]] * 4}]},
+    for bad in ({"fish": [{"kps": [[0, 0, 1]] * 4}]},                # the old four keypoints
+                {"fish": [{"kps": [[0, 0]] * 6}]},                   # not xyz
+                {"fish": [{"kps": [[0, 0, float("nan")]] * 6}]},
+                {"fish": [{"kps": [[0, 0, True]] * 6}]},
                 {"fish": "x"}):
         with pytest.raises(SessionError) as e:
             engine.put_labels(1, bad)
@@ -249,7 +261,7 @@ def test_session_over_http(engine, tmp_path):
         assert code == 200 and s["active"]
         assert call("POST", "/api/session/start")[0] == 409          # already open
         assert call("GET", "/api/labels/1")[0] == 404                # open, nothing there
-        fish = [{"kps": [[0, 0, 800], [1, 0, 800], [2, 0, 800], [3, 0, 800]]}]
+        fish = [{"kps": [[i, 0, 800] for i in range(6)]}]
         assert call("PUT", "/api/labels/1", {"fish": fish})[0] == 200
         code, rec = call("GET", "/api/labels/1")
         assert code == 200 and rec["status"] == "labeled" and len(rec["fish"]) == 1
