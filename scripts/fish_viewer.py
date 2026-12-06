@@ -2,8 +2,11 @@
 the skeletons drawn on top on the right.
 
 Usage:
-    uv run --group train python scripts/fish_viewer.py [--weights outputs/fishnet/fishnet_<session>.pt] [--svo rec.svo2]
-                                                       [--calibration file.yml] [--depth-mode NEURAL] [--frame N] [--config setup.json]
+    uv run --group train python scripts/fish_viewer.py [--weights outputs/fishnet/fishnet_main_3f.pt] [--svo rec.svo2]
+                                                       [--calibration file.yml] [--depth-mode NEURAL_PLUS] [--frame N] [--config setup.json]
+
+Works with both variants written by notebooks/fishnet_poc.ipynb: `1f` (current frame) and `3f` (current frame and the two before it;
+the viewer reads the earlier frames from the recording itself). Checkpoints from the old 4-keypoint models still load.
 
 Everything can also be loaded from the buttons. "Save config..." / "Load config..." (or --config) store and restore a whole
 setup as JSON: weights, recording, calibration ("factory" or a file), depth mode, frame and the display controls. Relative
@@ -17,8 +20,9 @@ Controls:
     Slider / Left, Right    step by "step" frames (Shift: ~1 s)        Space   play (as fast as depth + network run)
     Mouse wheel             over the 3D view: zoom; elsewhere: step frames
     Drag in the 3D view     left: rotate, right or middle: pan         R       reset the 3D view
-The skeleton is drawn over the cloud (not hidden by it): snout blue, mid-body green, caudal peduncle orange, tail fork red.
-Fork length is the straight snout-to-fork distance; path length follows the four keypoints.
+The skeleton is drawn over the cloud (not hidden by it). The six points are coloured as in the annotation tool, head to tail:
+red, orange, yellow, green, blue, purple (the legend under the views names them). Fork length is the straight snout-to-fork
+distance; path length follows the keypoints.
 """
 
 import argparse
@@ -42,7 +46,7 @@ CONFIG_DIR = OUTPUTS_DIR / "viewer_configs"
 PANEL_W, PANEL_H = 720, 405
 CACHE_FRAMES = 16
 FACTORY = "factory"                       # user_calibration value: the SDK's factory calibration, not the checkpoint's file
-KP_RGB = [(59, 107, 255), (34, 197, 94), (255, 159, 28), (239, 68, 68)]     # snout, mid-body, peduncle, fork
+KP_RGB = [(255, 64, 64), (255, 160, 48), (255, 238, 64), (64, 224, 96), (64, 160, 255), (192, 96, 255)]     # head to tail, same colours as the annotation tool
 SKEL_RGB = (255, 230, 0)
 BG = (18, 18, 22)
 
@@ -193,6 +197,15 @@ class App:
     # ---- worker thread ----
     def _worker(self):
         reader = None
+        decoded: OrderedDict[int, tuple] = OrderedDict()      # (rgb, depth) of recent frames: a temporal model re-reads the same history frames
+
+        def get(idx):
+            if idx not in decoded:
+                decoded[idx] = (reader.read(idx)[0], reader.read_depth(idx))
+                while len(decoded) > 8:
+                    decoded.popitem(last=False)
+            return decoded[idx]
+
         while not self.stop:
             with self.lock:
                 job = None
@@ -208,6 +221,7 @@ class App:
                 if job[0] == "open":
                     if reader is not None:
                         reader.close(); reader = None
+                    decoded.clear()
                     path, calib, mode = job[1]
                     self.results.put(("status", f"opening {path.name} (depth mode {mode}; the first NEURAL run can take minutes)..."))
                     reader = SvoReader(path, calibration_file=calib, depth_mode=mode)
@@ -218,13 +232,18 @@ class App:
                 else:
                     idx = job[1]
                     t0 = time.perf_counter()
-                    rgb, _ = reader.read(idx)
-                    depth = reader.read_depth(idx)
+                    rgb, depth = get(idx)
                     t1 = time.perf_counter()
                     rk = reader.calibration()["rectified"]["left"]
                     K = np.array([rk[k] for k in ("fx", "fy", "cx", "cy")], np.float64)
                     model, cfg = self.model, self.cfg
-                    pred = infer(model, cfg, rgb, depth, K) if model is not None else None
+                    pred = None
+                    if model is not None:
+                        rgbs, depths = [rgb], [depth]
+                        for k in range(1, cfg["arch"].get("frames", 1)):          # temporal model: the previous frames, oldest first
+                            r_k, d_k = get(max(0, idx - cfg["input"].get("frame_gap", 1) * k))
+                            rgbs.insert(0, r_k); depths.insert(0, d_k)
+                        pred = infer(model, cfg, rgbs, depths, K)
                     self.results.put(("frame", idx, dict(rgb=rgb, depth=depth, K=K, pred=pred, t_read=t1 - t0,
                                                          t_net=time.perf_counter() - t1)))
             except BaseException as e:      # SystemExit too: the SDK import raises it when pyzed is missing
@@ -239,10 +258,12 @@ class App:
         if calib == FACTORY:
             calib = None
         elif calib is None and self.cfg is not None:
-            c = Path(self.cfg["train"].get("calibration", ""))
+            tr = self.cfg["train"]
+            c = Path(str((tr["sources"][0] if tr.get("sources") else tr).get("calibration", "")))
             if c.is_file():
                 calib = c
-        mode = self.user_depth_mode or (self.cfg["train"].get("depth_mode") if self.cfg else None) or "NEURAL"
+        tr = self.cfg["train"] if self.cfg else {}
+        mode = self.user_depth_mode or (tr["sources"][0] if tr.get("sources") else tr).get("depth_mode") or "NEURAL"
         self.playing = False
         self.svo, self.cache = path, OrderedDict()
         self.cam_ready = False
@@ -371,8 +392,16 @@ class App:
             elif kind == "model":
                 self.model, self.cfg = msg[1], msg[2]
                 t = self.cfg["train"]
+                srcs = t.get("sources") or [t]
+                nf, gap = self.cfg["arch"].get("frames", 1), self.cfg["input"].get("frame_gap", 1)
+                names = self.cfg.get("keypoints") or list(KEYPOINTS[: self.cfg["arch"]["nk"]])
+                for i in range(len(KEYPOINTS)):                                  # legend follows the checkpoint (4-point models too)
+                    if i < len(names):
+                        dpg.set_value(f"kp{i}", f"* {names[i]}")
+                    dpg.configure_item(f"kp{i}", show=i < len(names))
                 dpg.set_value("weights_txt", f"weights: {msg[3].name}   |   input {self.cfg['input']['in_w']}x{self.cfg['input']['in_h']}, "
-                                             f"trained on {t.get('session')} ({t.get('depth_mode')}), saved {t.get('saved')}   |   device {self.model.device}")
+                                             f"{'1 frame' if nf == 1 else f'{nf} frames, {gap} apart'}, {self.cfg['arch']['nk']} keypoints, trained on "
+                                             f"{len(srcs)} recording(s) ({srcs[0].get('depth_mode')}), saved {t.get('saved')}   |   device {self.model.device}")
                 self.set_status("weights loaded")
                 self.cache.clear()
                 self.weights_path = msg[3]
@@ -391,7 +420,7 @@ class App:
                                          f"   |   calibration {i['calib'].name if i['calib'] else 'factory'}")
                 warn = ""
                 if self.cfg is not None:
-                    kt = self.cfg["train"].get("K")
+                    kt = (self.cfg["train"].get("sources") or [self.cfg["train"]])[0].get("K")
                     if kt:
                         k0 = np.array([kt[k] for k in ("fx", "fy", "cx", "cy")])
                         if np.abs(i["K"] / k0 - 1).max() > 0.02 or i["w"] != self.cfg["input"]["full_w"]:
@@ -598,8 +627,8 @@ class App:
                 dpg.add_slider_int(label="farthest (mm)", tag="zmax", default_value=3000, min_value=500, max_value=10000, width=140,
                                    callback=lambda *_: self.refresh_frame())
             with dpg.group(horizontal=True):
-                for name, c in zip(KEYPOINTS, KP_RGB):
-                    dpg.add_text(f"* {name}", color=c)
+                for i, (name, c) in enumerate(zip(KEYPOINTS, KP_RGB)):
+                    dpg.add_text(f"* {name}", color=c, tag=f"kp{i}")
             dpg.add_text("", tag="fish_txt")
         with dpg.handler_registry():
             dpg.add_key_press_handler(callback=self.on_key)
