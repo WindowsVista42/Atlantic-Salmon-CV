@@ -5,7 +5,8 @@ Usage:
     uv run --group train python scripts/fish_viewer.py [--weights outputs/fishnet/fishnet_main_3f.pt] [--svo rec.svo2]
                                                        [--calibration file.yml] [--depth-mode NEURAL_PLUS] [--frame N] [--config setup.json]
 
-Works with both variants written by notebooks/fishnet_poc.ipynb: `1f` (current frame) and `3f` (current frame and the two before it;
+Works with any model size (the checkpoint says which backbone to build, e.g. the small ConvNeXt-Femto models from rgbd_ae_small.ipynb and
+rgbd_ae_light_small.ipynb) and with both variants written by notebooks/fishnet_poc.ipynb: `1f` (current frame) and `3f` (current frame and the two before it;
 the viewer reads the earlier frames from the recording itself). Checkpoints from the old 4-keypoint models still load.
 
 Everything can also be loaded from the buttons. "Save config..." / "Load config..." (or --config) store and restore a whole
@@ -399,7 +400,8 @@ class App:
                     if i < len(names):
                         dpg.set_value(f"kp{i}", f"* {names[i]}")
                     dpg.configure_item(f"kp{i}", show=i < len(names))
-                dpg.set_value("weights_txt", f"weights: {msg[3].name}   |   input {self.cfg['input']['in_w']}x{self.cfg['input']['in_h']}, "
+                dpg.set_value("weights_txt", f"weights: {msg[3].name}   |   {self.cfg['arch'].get('backbone', '?')} {sum(q.numel() for q in self.model.parameters()) / 1e6:.1f}M parameters, "
+                                             f"input {self.cfg['input']['in_w']}x{self.cfg['input']['in_h']}, "
                                              f"{'1 frame' if nf == 1 else f'{nf} frames, {gap} apart'}, {self.cfg['arch']['nk']} keypoints, trained on "
                                              f"{len(srcs)} recording(s) ({srcs[0].get('depth_mode')}), saved {t.get('saved')}   |   device {self.model.device}")
                 self.set_status("weights loaded")
@@ -576,7 +578,7 @@ class App:
 
     def build(self):
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        weights_dir = OUTPUTS_DIR / "fishnet"
+        weights_dir = OUTPUTS_DIR / "fishnet" if (OUTPUTS_DIR / "fishnet").is_dir() else OUTPUTS_DIR      # the notebooks write to other folders under outputs/ too
         with dpg.texture_registry():
             dpg.add_dynamic_texture(PANEL_W, PANEL_H, to_texture(np.full((PANEL_H, PANEL_W, 3), BG, np.uint8)), tag="tex_frame")
             dpg.add_dynamic_texture(PANEL_W, PANEL_H, to_texture(np.full((PANEL_H, PANEL_W, 3), BG, np.uint8)), tag="tex_3d")

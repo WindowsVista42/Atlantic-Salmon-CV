@@ -124,6 +124,27 @@ of you confirms each action and shows the live length (cm) of each fish through 
 frames prefetched either side (k) are set in the server window; the frame after and the jump target are rendered first. Frames
 you move past are not stored unless a fish is complete. Desktop keys, for checking the flow without a headset: arrows, J, S, E, U.
 
+### Training the skeleton model
+
+`notebooks/fishnet_poc.ipynb` trains the 6-keypoint model on every annotated recording (found automatically under
+`outputs/annotations/`) and compares a single-frame model (`1f`) with one that also sees the two previous frames (`3f`),
+with photometric, depth-noise and particle augmentations. It is resumable and can run unattended; details in
+[docs/fishnet-training.md](docs/fishnet-training.md). `FISHNET_SMOKE=1` does a dry run on a handful of frames.
+
+```powershell
+uv run jupyter-execute notebooks/fishnet_poc.ipynb --inplace
+```
+
+### Fixing up predictions and confirming VR labels
+
+`scripts/fish_annotator.py` goes through a recording frame by frame (your VR labels, frames where the model sees a fish, and
+frames to check for missed fish), shows the frame next to a top-down point cloud, and lets you drag the keypoints, confirm,
+mark empty or send a frame back to VR. It saves the labels training reads; see [docs/fish-annotator.md](docs/fish-annotator.md).
+
+```powershell
+uv run --group train python scripts/fish_annotator.py --svo "data/.../recording.svo2" --start
+```
+
 ### Automatic selection
 
 `scripts/auto_select_frames.py` picks frames from the scan automatically so the board covers as much of the image as

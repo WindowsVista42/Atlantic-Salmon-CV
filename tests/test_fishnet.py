@@ -252,6 +252,38 @@ def test_cache_roundtrip_and_clip_dataset(world):
     assert torch.equal(fixed[0]["x"], fixed[0]["x"])
 
 
+def test_loss_mask_is_opt_in_and_only_touches_the_no_fish_term():
+    fish = [fish_at(-40, 0, 700)]
+    hm, t = fd.make_targets(fish, np.array(K0), W // 4, H // 4, 4, 8)
+    b = {k: torch.from_numpy(v)[None] for k, v in t.items()}
+    b["hm"] = torch.from_numpy(hm)[None]; b["K"] = torch.tensor(K0, dtype=torch.float32)[None]
+    g = torch.Generator().manual_seed(0)
+    out = (torch.randn(1, 1, H // 4, W // 4, generator=g), torch.zeros(1, 2 * NK, H // 4, W // 4), torch.zeros(1, NK, H // 4, W // 4))
+    plain, p0 = fish_loss(out, b)
+    ones, p1 = fish_loss(out, {**b, "lm": torch.ones(1, 1, H // 4, W // 4)})
+    assert np.isclose(p0["hm"], p1["hm"])                                              # a mask of ones changes nothing
+    zero, p2 = fish_loss(out, {**b, "lm": torch.zeros(1, 1, H // 4, W // 4)})
+    p = torch.sigmoid(out[0]).clamp(1e-4, 1 - 1e-4); pos = (b["hm"] == 1).float()
+    only_pos = float(-(torch.log(p) * (1 - p) ** 2 * pos).sum() / pos.sum())
+    assert np.isclose(p2["hm"], only_pos, rtol=1e-5) and p2["hm"] < p0["hm"]            # all ignored: positives only
+    assert np.isclose(p2["off"], p0["off"]) and np.isclose(p2["z"], p0["z"])            # the other terms are untouched
+
+
+def test_dataset_loss_mask(world):
+    tmp, ann = world
+    root = tmp / "cache"
+    a = fd.discover_sources(ann, log=lambda m: None)[0]
+    make_cache(a, root, [30, 5], np.random.default_rng(0))
+    data = {**DATA, "frames": 1}
+    assert "lm" not in fd.FishClips([a], [(0, 30)], data, None, root)[0]                  # off by default
+    ds = fd.FishClips([a], [(0, 30), (0, 5)], {**data, "loss_mask": dict(kind="taper_depth", empty_weight=0.5)}, AugCfg(), root)
+    lab, emp = ds[0], ds[1]
+    assert lab["lm"].shape == (1, H // 4, W // 4) and set(lab["lm"].unique().tolist()) <= {0.0, 1.0}
+    cy, cx = lab["ctr"][0].tolist()
+    assert lab["lm"][0, cy, cx] == 1 and 0 < lab["lm"].mean() < 0.5                       # the fish is inside, most of the frame is ignored
+    assert torch.all(emp["lm"] == 0.5) and not emp["valid"].any()                         # an empty frame: weighted negatives everywhere
+
+
 # ---- model --------------------------------------------------------------------------------------------------------------
 def test_temporal_model_starts_as_the_single_frame_rgb_model():
     try:

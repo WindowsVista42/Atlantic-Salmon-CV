@@ -77,12 +77,16 @@ class SkeletonNet(nn.Module):
                 self.off[-1].weight.mul_(0.1)
                 self.off[-1].bias.zero_()
 
-    def forward(self, x):
+    def features(self, x):
+        """Encoder + top-down feature pyramid: (B, ch, h/4, w/4). Everything the three heads share."""
         feats = self.enc(x)
         y = self.lat[-1](feats[-1])
         for f, lat in zip(reversed(feats[:-1]), reversed(self.lat[:-1])):
             y = F.interpolate(y, size=f.shape[-2:], mode="nearest") + lat(f)
-        y = self.smooth(y)
+        return self.smooth(y)
+
+    def forward(self, x):
+        y = self.features(x)
         return self.heat(y), self.off(y) * self.off_scale, self.logz(y)
 
 

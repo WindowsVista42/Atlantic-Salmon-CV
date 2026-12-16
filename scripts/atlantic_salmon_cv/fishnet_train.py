@@ -59,7 +59,10 @@ def fish_loss(out, b, stride=4, off_scale=32.0, w=W_LOSS):
     hm = b["hm"]
     p = torch.sigmoid(h).clamp(1e-4, 1 - 1e-4)
     pos = (hm == 1).float()
-    l_hm = -((torch.log(p) * (1 - p) ** 2 * pos).sum() + (torch.log(1 - p) * p ** 2 * (1 - hm) ** 4 * (1 - pos)).sum()) / pos.sum().clamp(min=1)
+    neg = torch.log(1 - p) * p ** 2 * (1 - hm) ** 4 * (1 - pos)
+    if "lm" in b:                                    # masked run: "no fish here" only counts where lm says so (fishnet_mask.py)
+        neg = neg * b["lm"]
+    l_hm = -((torch.log(p) * (1 - p) ** 2 * pos).sum() + neg.sum()) / pos.sum().clamp(min=1)
     rc = region_cells(b, stride)
     if rc is None:
         zero = 0 * (o.sum() + z.sum())
@@ -218,8 +221,11 @@ def save_model(path, model, config):
 # ---- training loop ------------------------------------------------------------------------------------------------------
 def train(model, train_ds, val_ds, run_dir, config, *, steps, batch=16, lr_enc=1e-4, lr_head=4e-4, warmup=300, workers=8, eval_every=1000,
           ckpt_every=500, log_every=100, device="cuda", amp=True, seed=0, stride=4, off_scale=32.0, thr=0.3, extra_val=None, log=print,
-          stop_after=None):
+          stop_after=None, accum=1, worker_init=None):
     """Train for `steps` optimiser steps (cosine schedule), resuming from run_dir/last.pt when it exists.
+    accum: run each batch as this many smaller pieces and add up their gradients (same batch size per optimiser step, less GPU memory:
+    the peak is about that of batch / accum). The heatmap loss is normalised per piece, so it differs very slightly from accum=1.
+    worker_init: function run in every training loader worker at start-up (e.g. rgbd_ae.one_thread: one OpenCV thread each).
     extra_val: {name: dataset} evaluated at every eval too (e.g. the held-out set under heavy augmentation).
     stop_after: stop (without finishing the schedule) after this many steps in this call; used by smoke tests."""
     run_dir = Path(run_dir)
@@ -239,7 +245,7 @@ def train(model, train_ds, val_ds, run_dir, config, *, steps, batch=16, lr_enc=1
         step, hist, best = ck["step"], ck["hist"], ck["best"]
         log(f"resumed {run_dir.name} at step {step}/{steps}")
     g = torch.Generator().manual_seed(seed + step)
-    kw = dict(num_workers=workers, persistent_workers=workers > 0, prefetch_factor=4 if workers > 0 else None, pin_memory=device == "cuda")
+    kw = dict(num_workers=workers, persistent_workers=workers > 0, prefetch_factor=4 if workers > 0 else None, pin_memory=device == "cuda", worker_init_fn=worker_init)
     loader = DataLoader(train_ds, batch_size=batch, shuffle=True, drop_last=True, generator=g, **kw)
     val_loader = DataLoader(val_ds, batch_size=batch, num_workers=min(workers, 4), persistent_workers=workers > 0)
     extra = {k: DataLoader(v, batch_size=batch, num_workers=min(workers, 4)) for k, v in (extra_val or {}).items()}
@@ -256,24 +262,38 @@ def train(model, train_ds, val_ds, run_dir, config, *, steps, batch=16, lr_enc=1
         for b in loader:
             model.train()
             b = to_dev(b, device)
-            with torch.autocast(device, dtype=torch.bfloat16, enabled=amp and device == "cuda"):
-                out = model(b["x"])
-            loss, parts = fish_loss(out, b, stride, off_scale)
-            if not torch.isfinite(loss):
+            if hasattr(train_ds, "finish_batch"):
+                b = train_ds.finish_batch(b)         # GPU augmentation (FishClips(gpu_photo=True)); a no-op otherwise
+            n = len(b["x"])
+            per = -(-n // accum)
+            opt.zero_grad(set_to_none=True)
+            parts, total, finite = defaultdict(float), 0.0, True
+            for lo in range(0, n, per):
+                sb = b if accum == 1 else {k: v[lo:lo + per] if torch.is_tensor(v) else v for k, v in b.items()}
+                with torch.autocast(device, dtype=torch.bfloat16, enabled=amp and device == "cuda"):
+                    out = model(sb["x"])
+                loss_c, parts_c = fish_loss(out, sb, stride, off_scale)
+                if not torch.isfinite(loss_c):
+                    finite = False
+                    break
+                share = len(sb["x"]) / n
+                (loss_c * share).backward()
+                total += float(loss_c.detach()) * share
+                for k, v in parts_c.items():
+                    parts[k] += v * share
+            if not finite:
                 bad += 1
                 if bad > 20:
                     raise RuntimeError("20 non-finite losses in a row")
                 opt.zero_grad(set_to_none=True)
                 continue
             bad = 0
-            opt.zero_grad(set_to_none=True)
-            loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 10.0)
             opt.step(); sched.step()
             step += 1; done_here += 1
             for k, v in parts.items():
                 acc[k] += v * len(b["x"])
-            acc["total"] += float(loss.detach()) * len(b["x"]); n_acc += len(b["x"])
+            acc["total"] += total * len(b["x"]); n_acc += len(b["x"])
             if step % log_every == 0 or step == steps:
                 rate = (step - s0) / (time.time() - t0)
                 log(f"step {step:6d}/{steps} | " + " ".join(f"{k} {v / n_acc:.3f}" for k, v in acc.items()) + f" | {rate:.1f} it/s | eta {(steps - step) / rate / 60:.0f} min")

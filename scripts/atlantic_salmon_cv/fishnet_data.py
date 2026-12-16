@@ -25,7 +25,10 @@ from torch.utils.data import Dataset
 
 from atlantic_salmon_cv.fish_model import IMAGENET_MEAN, IMAGENET_STD, KEYPOINTS, clip_tensor
 from atlantic_salmon_cv.fishnet_aug import AugCfg, augment_clip, project
+from atlantic_salmon_cv import fishnet_gpu_aug as gpu_aug
+from atlantic_salmon_cv.fishnet_mask import downsample_depth, loss_mask
 from atlantic_salmon_cv.paths import DATA_DIR, OUTPUTS_DIR
+from atlantic_salmon_cv.review_store import REVIEW_DIR, source_key, training_frames
 
 CACHE_ROOT = DATA_DIR / "fishnet_cache_v2"
 ANNOTATIONS = OUTPUTS_DIR / "annotations"
@@ -67,10 +70,15 @@ def _safe(s: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "_", s).strip("_")
 
 
-def discover_sources(root: Path | None = None, include=None, exclude=(), min_labeled: int = 1, log=print) -> list[Source]:
+def discover_sources(root: Path | None = None, include=None, exclude=(), min_labeled: int = 1, log=print, review_root: Path | None = None) -> list[Source]:
     """Every annotation session under `root` (default outputs/annotations) with the current keypoint list, grouped into sources.
     include: session names to use (None = all); exclude: session names to skip; sources with fewer than `min_labeled` labelled
-    frames are dropped. Fish with a null keypoint are not used (counted in Source.partial_fish)."""
+    frames are dropped. Fish with a null keypoint are not used (counted in Source.partial_fish).
+
+    A recording that has a working file from the annotator (outputs/annotator/<key>.json, `review_root`) uses that file instead of its VR
+    sessions: only the frames you confirmed (and the ones you marked empty) are training data, so unconfirmed VR labels, frames
+    marked "needs VR" and frames not yet reviewed are all left out."""
+    review_root = Path(review_root) if review_root is not None else (Path(root).parent / "annotator" if root is not None else REVIEW_DIR)
     root = Path(root or ANNOTATIONS)
     groups: dict[tuple, dict] = {}
     for path in sorted(root.glob("*/labels.json")):
@@ -107,6 +115,24 @@ def discover_sources(root: Path | None = None, include=None, exclude=(), min_lab
         src = Source(key=_safe(f"{Path(svo).stem}__{Path(calib).stem if calib else 'factory'}__{mode}"), svo=Path(svo),
                      calibration=Path(calib) if calib else None, depth_mode=mode, K=m["K"], size=(m["width"], m["height"]),
                      fps=float(m.get("fps", 30)), frames=frames, sessions=g["sessions"], partial_fish=partial, num_frames=m.get("num_frames"))
+        rp = review_root / f"{src.key}.json"
+        if rp.is_file():
+            src.frames, _ = training_frames(rp)
+            src.sessions, src.partial_fish = src.sessions + ["review"], 0
+        if len(src.labeled) >= min_labeled:
+            out.append(src)
+        else:
+            log(f"skip {src.key}: {len(src.labeled)} labelled frames")
+    have = {s.key for s in out} | {source_key(svo, calib, mode) for svo, calib, mode in groups}
+    for rp in sorted(review_root.glob("*.json")) if review_root.is_dir() else []:          # working files of recordings without a VR session
+        if rp.name.endswith((".scan.json", ".needs_vr.json")) or rp.stem in have:        # side files of the annotator, not working files
+            continue
+        frames, m = training_frames(rp)
+        if not Path(m["svo"]).is_file():
+            log(f"skip {rp.stem}: recording not found: {m['svo']}")
+            continue
+        src = Source(key=rp.stem, svo=Path(m["svo"]), calibration=Path(m["calibration"]) if m.get("calibration") else None, depth_mode=m["depth_mode"],
+                     K=m["K"], size=(m["width"], m["height"]), fps=float(m.get("fps", 30)), frames=frames, sessions=["review"], num_frames=m.get("num_frames"))
         if len(src.labeled) >= min_labeled:
             out.append(src)
         else:
@@ -289,11 +315,15 @@ class FishClips(Dataset):
     """One item per (source, frame): a clip of `frames` frames (newest first, `gap` apart; missing / corrupted previous frames repeat
     the next newer one), augmented as a unit, as a (5 * frames, H, W) input with targets.
 
-    data: dict(frames, gap, in_w, in_h, stride, maxf, mean, std). aug: AugCfg or None. fixed_seed: draw the augmentation of item i
+    data: dict(frames, gap, in_w, in_h, stride, maxf, mean, std). Optional data["loss_mask"] = dict(kind, empty_weight, ...) (fishnet_mask.loss_mask)
+    adds a `lm` map: where the heatmap loss may say "no fish here" (around the annotated fish only; see fishnet_mask). Without it nothing
+    changes. aug: AugCfg or None. fixed_seed: draw the augmentation of item i
     from (fixed_seed, i), so evaluation under augmentation is repeatable; None = fresh randomness on every access."""
 
-    def __init__(self, sources, samples, data: dict, aug: AugCfg | None = None, root: Path | None = None, fixed_seed: int | None = None):
+    def __init__(self, sources, samples, data: dict, aug: AugCfg | None = None, root: Path | None = None, fixed_seed: int | None = None,
+                 gpu_photo: bool = False):
         self.sources, self.samples, self.data, self.aug, self.root, self.fixed_seed = sources, list(samples), data, aug, root, fixed_seed
+        self.gpu_photo = bool(gpu_photo and aug is not None and data["frames"] == 1)
 
     def __len__(self):
         return len(self.samples)
@@ -314,16 +344,40 @@ class FishClips(Dataset):
             rgbs.append(r); depths.append(dp)
         return rgbs, depths, K
 
+    def finish_batch(self, b: dict) -> dict:
+        """With gpu_photo the loader delivers compact items (uint8 / int16 images + augmentation parameters); this builds `x` from them
+        on the GPU (call it on a batch already on the device). Other batches pass through unchanged."""
+        if "rgb" not in b:
+            return b
+        d = self.data
+        b = dict(b)
+        b["x"] = gpu_aug.compose(b, d.get("mean", IMAGENET_MEAN), d.get("std", IMAGENET_STD))
+        for k in [k for k in b if k in ("rgb", "depth", "dclean", "alpha") or k.startswith("ph_")]:
+            del b[k]
+        return b
+
     def __getitem__(self, i):
         si, idx = self.samples[i]
         d = self.data
         rgbs, depths, Ks = self.load_clip(si, idx)
         fish = [np.asarray(P, np.float64) for P in self.sources[si].frames.get(idx, [])]     # unlabelled frames (jitter clips): no fish
+        compact = None
         if self.aug is not None:
             rng = np.random.default_rng() if self.fixed_seed is None else np.random.default_rng([self.fixed_seed, i])
-            rgbs, depths, Ks, fish, _ = augment_clip(rgbs, depths, Ks, fish, rng, self.aug, d["stride"])
+            if self.gpu_photo:
+                compact = gpu_aug.augment_clip_compact(rgbs, depths, Ks, fish, rng, self.aug, d["stride"])
+                depths, Ks, fish = [compact["depth"]], compact["K"], compact["fish"]
+            else:
+                rgbs, depths, Ks, fish, _ = augment_clip(rgbs, depths, Ks, fish, rng, self.aug, d["stride"])
         hm, t = make_targets(fish, Ks, d["in_w"] // d["stride"], d["in_h"] // d["stride"], d["stride"], d["maxf"])
-        out = dict(x=clip_tensor(rgbs, depths, d.get("mean", IMAGENET_MEAN), d.get("std", IMAGENET_STD)), hm=torch.from_numpy(hm),
-                   K=torch.tensor(Ks, dtype=torch.float32), idx=idx, src=si)
+        out = dict(hm=torch.from_numpy(hm), K=torch.tensor(Ks, dtype=torch.float32), idx=idx, src=si)
+        if compact is not None:
+            out.update(gpu_aug.to_item(compact))
+        else:
+            out["x"] = clip_tensor(rgbs, depths, d.get("mean", IMAGENET_MEAN), d.get("std", IMAGENET_STD))
         out.update({k: torch.from_numpy(v) for k, v in t.items()})
+        if d.get("loss_mask"):
+            used = [t["P"][n].astype(np.float64) for n in range(len(t["valid"])) if t["valid"][n]]      # the fish that really are in the targets
+            dc = downsample_depth(np.asarray(depths[0], np.float32), d["stride"]) if used else None
+            out["lm"] = torch.from_numpy(loss_mask(used, Ks, hm.shape[-1], hm.shape[-2], d["stride"], dc, d["loss_mask"], hm))[None]
         return out
