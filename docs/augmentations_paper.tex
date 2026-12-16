@@ -1,0 +1,15 @@
+\subsection{Data Augmentation}
+\label{sec:augmentation}
+
+We train on only a few hundred annotated fish, so every training clip is randomly augmented. The held-out set is never augmented. A second held-out pass with a fixed random seed and augmentation switched on measures robustness. The transforms fall into three groups, applied in this order: geometry, photometric, and depth corruption.
+
+\paragraph{Geometry.}
+Geometric transforms change the image, the camera intrinsics, and the 3D labels together, so the labels stay exact. We use a horizontal flip ($p=0.5$), zoom between $0.8\times$ and $1.25\times$ with a shift of up to 20\% of the image (equivalent to changing the focal length), and a roll of up to $15^\circ$ about the optical axis ($p=0.6$). A depth-scale transform ($p=0.5$, $0.86\times$ to $1.16\times$) scales the scene about the camera. The image stays the same, while every depth value and every label $z$ scales with it, so the fish appears longer or shorter in millimeters. This pushes the network to read the depth channel and not to memorize fish size. Fish centers are kept inside the image. Borders are gray in RGB and invalid in depth, and depth is resampled with nearest-neighbor interpolation so that holes are never blended.
+
+\paragraph{Photometric.}
+Applied to RGB only. Exposure ($\pm0.7$ stops), contrast, gamma, saturation, hue ($\pm8^\circ$), and a small per-channel gain cover camera and lighting variation. Underwater effects are simulated with a color cast that attenuates red ($p=0.5$), depth-dependent haze built from the clean depth map ($p=0.5$), uneven lighting from gradients, vignetting, and lamp spots ($p=0.6$), and moving caustics ($p=0.25$). Defocus blur ($p=0.3$), motion blur ($p=0.15$), and sensor noise (standard deviation up to 0.025 of full scale) complete the group.
+
+\paragraph{Depth corruption.}
+Stereo depth fails in ways the clean cache does not show, so we corrupt it on purpose: per-pixel noise of 0.2--2\% of the depth ($p=0.8$), spatially smooth noise of 1--6\% inside random patches covering 10--60\% of the image ($p=0.6$), invalid-depth patches ($p=0.6$) and speckle holes ($p=0.5$), rectangular blocks and thin full-width stripes of invalid depth that imitate stereo failures ($p=0.4$), and drifting particles ($p=0.6$) that become holes or false near-depth values and also appear as bright specks in RGB. With probability 0.02, the whole depth channel is invalid, which forces the network to fall back on RGB. On real frames, newly added holes cover a median of 2.2\% of the image (90th percentile 10.6\%).
+
+All probabilities and ranges are hand-chosen and were not tuned.

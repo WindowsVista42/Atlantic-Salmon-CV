@@ -210,3 +210,9 @@ Primary file: `outputs/calibration/12_04_2026/HD720_SN15044540_12-03-20_A.yml` (
 - A chosen because it keeps the factory principal point; B moves it (cy 379.8 vs 354.5) on only 21 pairs.
 - Depth was checked on the calibration frames only; absolute distance is not verified.
 - The user confirmed it applies to the fish recordings.
+
+### 2026-12-05: FishNet 6 keypoints, many recordings, temporal variant (`docs/fishnet-training.md`)
+`notebooks/fishnet_poc.ipynb` rewritten as a driver over `scripts/atlantic_salmon_cv/fishnet_{data,aug,train}.py` and `fish_model.py` (6 keypoints, `1f` vs `3f`, all annotation sessions, photometric / depth-noise / particle / roll / depth-scale augmentations, block split per recording, resumable step-based training, temporal-jitter metric).
+- **Tested:** 34 pytest tests (CPU, synthetic); the whole notebook executed headless in smoke mode on the CPU using the old sturgeon frames with 6 points interpolated from its 4 (two fake recordings, pre-filled cache); augmentation gallery checked by eye on real frames; geometry bookkeeping exact to 1e-13 px.
+- **Not tested:** cache decode from the real 12/04 recordings (needs the SDK + GPU, which the annotation session was using), GPU training speed / data-loader throughput, any real accuracy number (smoke runs 4 steps), temporal-jitter tracking on a real trained model, `fish_viewer.py` with a temporal checkpoint.
+- Augmentation strengths (`AugCfg`) are untuned first guesses.
